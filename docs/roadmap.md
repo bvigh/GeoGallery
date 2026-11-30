@@ -99,12 +99,18 @@ Data repairs on the existing deployments are operator work, not issues: the far 
 | #85 | Game: spread free rounds over places and periods like a challenge's | M, design |
 | #86 | Challenge draw: keep an item's use count after its challenge is deleted | S, design |
 | #87 | Challenge results: spread pins that land on one spot | S |
+| #102 | Play a trip or album gallery as a slideshow (`docs/slideshow.md` Step 1) | M |
+| #103 | Saved slideshows in albums, with an editor (`docs/slideshow.md` Step 2) | L |
+| #104 | Slideshows: pan and zoom keyframes in the editor (`docs/slideshow.md` Step 3) | M |
+| #105 | Slideshows: background music (`docs/slideshow.md` Step 4) | M |
 
 #39 is built for people with an account: a challenge's players are picked from the user list, its five items are drawn from what all of them can already see, and its link (`/game/<id>`) opens it for them alone. Its last point, challenges for people without an account, is share links (#43) and waits for that decision.
 
 #42 is built, with one change from the issue: the Admin page's Storage section gives each user's totals only (items, size, track points, counted on request), and each user sees their own storage per trip and per album in Settings, so trip and album names stay with their owners and album members. Ingest now records each file's size; `server backfill-sizes` reads the sizes of the rows stored before (one HEAD per object), and until it runs those items count as of unknown size.
 
 #81 to #87 are what #39's pull request (#80) left. #81 and #83 are one rule seen from the dialog and from the server; #83 closes the limit #80 accepted. #86 waits for evidence that deleting finished challenges brings repeats. #82 is built: the results open a round's photo or video full size.
+
+#102 to #105 are the four steps of `docs/slideshow.md`, which designs #55 ("Trip video") as slideshows; its questions were settled on 2026-11-30. #102 plays any trip or album gallery as a slideshow, with the corner map following along, and needs no backend change. #103 saves slideshows in albums: every member watches them, only the author edits, and an entry shows only an item of its album. It needs #98's tiles for its editor. #104 (pan and zoom) and #105 (music) build on #103. #55 stays open as their parent.
 
 ## Public release
 
@@ -129,7 +135,6 @@ Each needs a design note before it can be estimated.
 | #52 | Subtitles for video audio |
 | #53 | Help choose the best photo among near-duplicates |
 | #54 | Face recognition (parked: biometric data) |
-| #55 | Trip video |
 
 ## Dependencies
 
@@ -140,7 +145,8 @@ Each needs a design note before it can be estimated.
 - Location suggestions (#40) → keyframe suggestions (#41).
 - Albums in the challenge dialog (#81, built) and the pool's album rule (#83) go together; the count before creating (#84) follows the pool's rule.
 - Lint fix (#21) → CI (#47).
-- Track overlay (#32) → trip video (#55), perhaps.
+- Gallery play (#102) → saved slideshows (#103) → pan and zoom (#104), music (#105).
+- Thumbnails and grids (#98) → saved slideshows (#103), whose editor shows tiles.
 - "Why here?" (#61) → Checks page (#62), track overlay (#32), clock check (#63).
 - Clock check (#63) finds what #24 and #26 repair.
 
