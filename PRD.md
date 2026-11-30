@@ -432,7 +432,7 @@ Users with hundreds of files need bulk upload. The web UI enables this via the `
 | Roadmap | [docs/roadmap.md](docs/roadmap.md) — planned work, ranked, with issue numbers |
 | Authentication | [docs/auth.md](docs/auth.md) — identity provider setup, API tokens |
 | Sharing | [docs/sharing-albums.md](docs/sharing-albums.md) — albums design |
-| Deployment | [docs/deployment-hetzner.md](docs/deployment-hetzner.md) — a hosted instance |
+| Deployment | [docs/deployment.md](docs/deployment.md) — a hosted instance |
 | docker-compose.yml | [docker-compose.yml](docker-compose.yml) |
 | DB schema (migration 1) | [backend/migrations/000001_init.up.sql](backend/migrations/000001_init.up.sql) |
 | Trip auto-detection SQL | [backend/migrations/000002_trip_autodetect.up.sql](backend/migrations/000002_trip_autodetect.up.sql) |
