@@ -1,9 +1,9 @@
-# Deploying GeoGallery on Hetzner
+# Deploying GeoGallery
 
 This guide sets up a hosted GeoGallery instance with these parts:
 
-- **One Hetzner Cloud server.** It runs PostGIS, the backend, the frontend (nginx) and Caddy, which terminates TLS.
-- **Hetzner Object Storage**, which replaces MinIO for the media files.
+- **One Linux server**, a KVM virtual server with Ubuntu 24.04. It runs PostGIS, the backend, the frontend (nginx) and Caddy, which terminates TLS. The hosted instance runs on a Hostinger KVM 4 in Germany; until November 2026 it ran on a Hetzner Cloud CX23.
+- **Hetzner Object Storage**, which replaces MinIO for the media files and keeps the database dumps.
 - **Logto Cloud** for sign-in. See [auth.md](auth.md).
 - **Namecheap** DNS for your domain.
 - **GitHub Actions** for CI and deployments that you trigger.
@@ -13,37 +13,61 @@ Throughout this guide, replace `example.com` with your domain, `geo.example.com`
 ```
 Browser ──https──▶ Caddy :443 ──▶ frontend (nginx) ──/api──▶ backend ──▶ PostGIS
    │                                                            │
-   │  presigned GET (15 min)                                    │ PutObject / DeleteObject
-   └────────────────────────▶ Hetzner Object Storage ◀──────────┘
+   │  presigned GET (15 min)                                    │ PutObject / DeleteObject,
+   └────────────────────────▶ Hetzner Object Storage ◀──────────┘ ranged GET, ffprobe
    │
    └──── login redirect ────▶ Logto (auth.example.com)
 ```
 
-Browsers download media **directly from Object Storage** through presigned URLs. Media traffic therefore counts against the Object Storage egress quota, not against the server's traffic.
+Browsers download media **directly from Object Storage** through presigned URLs. Media traffic therefore counts against the bucket's egress quota, not against the server's traffic. The server mostly writes to the bucket, which is free. Its reads are small: the first 1 MiB of a photo or ffprobe on a video, for the file re-read in the "Why here?" view and for `server retime`. Inside Hetzner's `eu-central` they are free. From a server with another provider they count toward the bucket's egress, as do one-off jobs that read every original once.
 
 ---
 
-## 1. Choosing the Hetzner products
+## 1. Choosing a server and storage
 
-Prices are monthly, exclude VAT and follow the price list in effect since 15 June 2026. Check them on hetzner.com before you order.
+Prices are monthly and exclude VAT, as of November 2026. Check them before you order.
+
+### The server
+
+Any KVM virtual server with the following works:
+
+| Need | Why |
+|---|---|
+| x86-64 (amd64) | The database image (§8) builds on `postgis/postgis:16-3.7`, which is published for amd64 only. An ARM server, such as Hetzner's CAX line, needs another PostGIS base image, such as `imresamu/postgis`, and arm64 builds of the backend and frontend images. |
+| 4 vCPU | ffmpeg transcodes videos during upload, and the images are built on the server (§12). |
+| 8 GB of RAM or more | With 16 GB, PostgreSQL keeps the whole database in memory: one real library's is 4.5 GB. The Checks page and the Admin page's storage count then read `gps_tracks` from memory. |
+| 100 GB of disk or more | The disk holds the database, 14 days of dumps, Docker images and upload spools. An upload is spooled to disk 2–3 times, so the disk must hold several copies of your largest video. The media stays in the bucket. |
+| A firewall outside the server | Docker writes its own iptables rules for published ports and bypasses `ufw`. |
+| A console that works without SSH | It is the way back in after an SSH or firewall mistake. |
+| A location in the EU | The privacy policy (`frontend/public/privacy.html` §4) names the provider and the country. Update it when either changes. |
+| IPv6 (optional) | Without it, leave out the AAAA record (§5). |
+
+Two servers that meet these:
+
+| | Hostinger KVM 4 (the hosted instance) | Hetzner Cloud CX33 |
+|---|---|---|
+| CPU | 4 vCPU, shared; 2.4 cores sustained, more on CPU credits (below) | 4 vCPU, shared |
+| RAM, disk | 16 GB, 200 GB NVMe | 8 GB, 80 GB |
+| Firewall outside the server | hPanel's managed firewall | Cloud Firewall, free |
+| Console without SSH | hPanel's Web Console, with root's password | Hetzner Console |
+| Provider backups | Weekly, two kept, included | Daily, 7 kept, +20% of the server price |
+| IPv6 | Not stated by Hostinger; check yours (§4) | Yes |
+| Reads from the bucket | Count toward its egress | Free inside `eu-central` |
+| Price | $12.99 on a 24-month term paid up front (a November 2026 offer), then $28.99 | €8.49 + IPv4 |
+
+**CPU credits on Hostinger.** Every [Hostinger VPS plan](https://www.hostinger.com/vps-hosting) sustains 60% of its vCPUs, 2.4 cores on the KVM 4. Above that it spends [CPU credits](https://www.hostinger.com/support/how-cpu-credits-work-on-hostinger-vps/). A full balance lasts about 3 hours on all four cores; after that the server gets 30% until the credits refill. A transcode or an image build is a burst that the balance covers many times. A separate [limit](https://www.hostinger.com/support/6899741-what-is-the-cpu-use-limit-for-vps-at-hostinger/) on "high CPU usage for a long period" has no published threshold.
+
+**If Hetzner's CX line is sold out:** try another location in `eu-central` (NBG1 or HEL1). CAX21 (€10.49, ARM) needs the PostGIS base image swap described above. CPX22 and CPX32 (€19.49 / €35.49) also work, but cost 2–4 times as much since the June 2026 increase.
+
+**Location and image.** Put the server in the EU, as near to the bucket as the provider allows: FSN1 at Hetzner, Germany at Hostinger. Choose plain Ubuntu 24.04, without a control panel or app template, because Docker comes from Docker's own repository (§7). At Hostinger both are chosen at checkout, and changing either later means a reinstall that deletes the server with its backups.
+
+### Object Storage
 
 | Product | Choice | Approx. price | Why |
 |---|---|---|---|
-| Cloud server | **CX33**: 4 vCPU (shared, x86), 8 GB RAM, 80 GB disk | €8.49 + IPv4 | ffmpeg transcoding needs the CPU. Uploads are spooled to disk 2–3 times, so the disk must hold several copies of your largest video. |
-| Server backups | Enable on the server | +20% of the server price | Daily whole-disk snapshots, 7 kept. |
 | Object Storage | 1 bucket, location **FSN1** (or NBG1) | €6.49 | Includes 1 TB of storage and 1 TB of egress. Further egress costs €1/TB. |
-| Cloud Firewall | 1 firewall | free | |
 
-**Server location:** put the server and the bucket in the same location, for example both in Falkenstein (FSN1). Traffic between the server and Object Storage inside `eu-central` is free.
-
-**Why x86 and not ARM (CAX):** the `postgis/postgis:16-3.4` image is published for **amd64 only**. CAX servers would need a different PostGIS image, such as `imresamu/postgis`, and arm64 builds of the backend and frontend images.
-
-**If CX is sold out:** hetzner.com currently marks the "Cost-Optimized" line (CX) as unavailable at times. In that case:
-- Try another location in the same zone (NBG1 or HEL1).
-- Or take **CAX21** (€10.49, ARM). This needs the PostGIS image swap described above.
-- **CPX22/CPX32** (€19.49 / €35.49) also work, but cost 2–4 times as much since the June 2026 increase.
-
-**Expected total:** about €17–18 per month, excluding VAT. Logto Cloud's free plan costs nothing.
+**Expected total:** the server, plus €6.49 for Object Storage. Logto Cloud's free plan costs nothing.
 
 ---
 
@@ -111,14 +135,19 @@ The backend's settings for Hetzner:
 | `S3_BUCKET` | `geogallery-<you>` |
 | `S3_ACCESS_KEY`, `S3_SECRET_KEY` | the generated credentials |
 
-`storage.NewClient` hard-codes path-style addressing (`UsePathStyle = true`), which produces URLs like `https://fsn1.your-objectstorage.com/<bucket>/<key>`. Hetzner documents virtual-hosted style, but its Ceph-based endpoint also accepts path style. If presigned URLs or uploads fail, see [§14](#14-known-gaps-to-fix-in-the-repo).
+The credentials work from a server with any provider. `storage.NewClient` hard-codes path-style addressing (`UsePathStyle = true`), which produces URLs like `https://fsn1.your-objectstorage.com/<bucket>/<key>`. Hetzner documents virtual-hosted style, but its Ceph-based endpoint also accepts path style. If presigned URLs or uploads fail, see [§15](#15-known-gaps-to-fix-in-the-repo).
 
 ---
 
 ## 4. Server and firewall
 
-1. Upload your SSH public key: **Security → SSH keys**.
-2. Create a **Firewall** (**Firewalls → Create firewall**) with these inbound rules:
+1. **Order the server.**
+   - Image: **Ubuntu 24.04**, plain.
+   - Location: in the EU (§1). At Hetzner, FSN1, the same as the bucket.
+   - SSH key: yours. At Hetzner, upload it first under **Security → SSH keys**. If the provider's setup asks for none, give root a long random password and add your key first thing in §7.
+   - At Hetzner also: type **CX33**, public IPv4 and IPv6, **Backups: on**, name `geogallery`.
+2. **Keep root's password** in your password manager, even when you log in with a key. Hostinger's Web Console logs in over SSH when you open it with one click. With SSH blocked, it asks for a username and password instead. hPanel can set a new password.
+3. **Create the provider's firewall** with these inbound rules, everything else dropped, and attach it to the server:
 
    | Protocol | Port | Source |
    |---|---|---|
@@ -127,28 +156,28 @@ The backend's settings for Hetzner:
    | TCP | 443 | any |
    | UDP | 443 | any (HTTP/3) |
 
-   Docker writes its own iptables rules and bypasses `ufw`. The Hetzner Cloud Firewall runs outside the VM, so it is the dependable layer. In addition, the production compose file publishes no ports except Caddy's.
-3. Create the **server**:
-   - Location: FSN1, the same as the bucket.
-   - Image: **Ubuntu 24.04**.
-   - Type: **CX33**.
-   - Networking: public IPv4 and IPv6.
-   - SSH key: yours.
-   - Firewall: the one from step 2.
-   - **Backups: on.**
-   - Name: `geogallery`.
-4. Note the IPv4 and IPv6 addresses.
+   - At Hetzner: **Firewalls → Create firewall**.
+   - At Hostinger: a rule set on the VPS's firewall page in hPanel ([guide](https://www.hostinger.com/support/4805502-how-to-set-up-a-firewall-at-vps/)).
+
+   Docker writes its own iptables rules and bypasses `ufw`. Hetzner's Cloud Firewall runs outside the server, so it catches a port that Docker publishes by mistake. Hostinger applies its firewall outside the server too, but it does not document whether it catches such ports or whether it filters IPv6. So the production compose file publishes no ports except Caddy's, and `ufw` (§7) covers the server itself.
+4. **Note the IPv4 and IPv6 addresses.**
+5. **Check the server before any personal data reaches it.** At Hostinger, do this within the 30-day [refund](https://www.hostinger.com/legal/refund-policy) window.
+   - `lsb_release -d; nproc; free -m; df -h /` shows the system and the size you ordered.
+   - IPv6: `ip -6 addr show scope global` lists an address, and `curl -6 -sS https://cloudflare.com/cdn-cgi/trace | grep ip=` prints it. Without one, leave out the AAAA record (§5).
+   - The console works without SSH. In the provider's console, run `ufw deny 22/tcp && ufw --force enable`. SSH from your laptop must now fail while the console keeps working. Then run `ufw --force reset`.
+   - `timedatectl` says the clock is synchronised. Presigned URLs and sign-in tokens fail on a skewed clock.
+   - `systemctl list-units --type=service --state=running` shows what the provider runs on the server. Hostinger installs a malware scanner, and its Web Console offers an AI agent. Use the plain console instead: whatever the agent reads goes to the AI service behind it, and on this server a command's output can contain database rows or `.env`.
 
 ---
 
 ## 5. DNS at Namecheap
 
-Keep Namecheap as the DNS host; moving DNS to Hetzner is not necessary. Go to **Domain List → Manage → Advanced DNS → Host records** and add:
+Keep Namecheap as the DNS host; moving DNS to the server's provider is not necessary. Go to **Domain List → Manage → Advanced DNS → Host records** and add:
 
 | Type | Host | Value | TTL |
 |---|---|---|---|
 | A | `geo` | server IPv4 | Automatic |
-| AAAA | `geo` | server IPv6 | Automatic |
+| AAAA | `geo` | server IPv6 (leave the record out if the server has none) | Automatic |
 | CNAME | `auth` | `domains.logto.app` | Automatic |
 
 - To serve the app on the bare domain instead, use host `@` and set `PUBLIC_URL=https://example.com`.
@@ -185,13 +214,13 @@ Check that Logto's free plan includes a custom domain. If it does not, you can s
 
 ## 7. Preparing the server
 
-Log in as root once and set up a non-root user, the firewall basics and Docker:
+Log in as root and set up a non-root user and Docker. **Keep this root session open** until the SSH test below passes.
 
 ```bash
 ssh root@<ipv4>
 
 apt update && apt -y full-upgrade
-apt -y install unattended-upgrades fail2ban git jq rclone
+apt -y install unattended-upgrades fail2ban git jq rclone ufw
 dpkg-reconfigure -plow unattended-upgrades
 
 # Docker Engine and the compose plugin from Docker's apt repository
@@ -215,7 +244,8 @@ systemctl restart systemd-journald
 echo '{ "log-driver": "journald" }' > /etc/docker/daemon.json
 systemctl restart docker
 
-# 4 GB swap: protects against OOM when ffmpeg and an image build run at the same time
+# 4 GB swap: protects against OOM when ffmpeg and an image build run at the same time.
+# Check first: `swapon --show` prints nothing on a server without swap.
 fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 echo '/swapfile none swap sw 0 0' >> /etc/fstab
 
@@ -228,7 +258,9 @@ chown -R deploy:deploy /home/deploy/.ssh && chmod 700 /home/deploy/.ssh
 mkdir -p /srv/geogallery && chown deploy:deploy /srv/geogallery
 ```
 
-Harden SSH with `/etc/ssh/sshd_config.d/10-hardening.conf`:
+If root has no `authorized_keys` because you logged in with its password, write your public key to `/home/deploy/.ssh/authorized_keys` instead. Give `deploy` two keys: your laptop's and a spare one kept elsewhere. Check with `docker run --rm hello-world`. `docker info` should show `overlay2` and cgroup version 2.
+
+**SSH.** Harden it with `/etc/ssh/sshd_config.d/10-hardening.conf`:
 
 ```
 PermitRootLogin no
@@ -236,7 +268,24 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 ```
 
-Run `systemctl reload ssh`. **Before you close the root session, test `ssh deploy@<ipv4>` in a second terminal.**
+Then check the configuration and reload SSH:
+
+```bash
+sshd -t && systemctl reload ssh
+```
+
+**Before you close the root session, test `ssh deploy@<ipv4>` in a second terminal.** If you are locked out anyway, the provider's console with root's password gets you back in. At Hostinger, hPanel also has **Reset SSH** and **Reset firewall**.
+
+**The host firewall.** `ufw status verbose` shows whether one already runs. Allow SSH before anything is enabled:
+
+```bash
+ufw allow 22/tcp            # first, whatever ufw status said
+ufw default deny incoming && ufw default allow outgoing
+ufw allow 80/tcp && ufw allow 443/tcp && ufw allow 443/udp
+ufw enable
+```
+
+`ufw` applies each rule to IPv4 and IPv6. It does not cover the ports that Docker publishes, so never give `db` or `backend` a `ports:` line. A port opened for debugging binds to the loopback address: `"127.0.0.1:5432:5432"`.
 
 **Log retention.** The privacy policy (`frontend/public/privacy.html`) promises that server logs are deleted after 14 days at the latest. Caddy writes no access log, but nginx logs each request with the client IP (from Caddy's `X-Forwarded-For`), and Docker's default `json-file` driver never deletes anything. Docker can only rotate its logs by size, not by age, so the setup above sends container logs to journald instead:
 - `MaxFileSec=1day` starts a new journal file every day. journald deletes a whole file once its **oldest** entry is older than `MaxRetentionSec`, so 13 days keeps every entry for at most about 14.
@@ -250,6 +299,7 @@ Clone the repository as `deploy`:
 ```bash
 ssh deploy@<ipv4>
 git clone https://github.com/bvigh/GeoGallery.git /srv/geogallery
+```
 
 ---
 
@@ -260,14 +310,37 @@ The development `docker-compose.yml` does not fit production:
 - The backend waits for MinIO.
 - It publishes the database and backend ports.
 
-Production therefore uses a separate compose file. Add these files to the repository so that CI deploys them too.
+Production therefore uses a separate compose file, and a database image of its own with pgvector. Add these files to the repository so that CI deploys them too.
+
+### `deploy/db/Dockerfile`
+
+```dockerfile
+FROM postgis/postgis:16-3.7
+ARG PGVECTOR_VERSION=0.8.7
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential git ca-certificates postgresql-server-dev-16 \
+ && git clone --depth 1 --branch v${PGVECTOR_VERSION} \
+      https://github.com/pgvector/pgvector.git /tmp/pgvector \
+ && make -C /tmp/pgvector OPTFLAGS="" \
+ && make -C /tmp/pgvector install \
+ && rm -rf /tmp/pgvector \
+ && apt-get purge -y build-essential git postgresql-server-dev-16 \
+ && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+```
+
+- `postgis/postgis:16-3.7` is Debian 13 with PostgreSQL 16, so a database made by the older `16-3.4` image needs no `pg_upgrade`, but it does need the steps in §13 ("Switching a database to this image").
+- pgvector is built from source at a pinned tag, so the image names its exact version. `OPTFLAGS=""` keeps the compiler from tuning the build to the CPU it was built on (pgvector's default, `-march=native`), so the image still runs when the server moves to another CPU.
+- Visual search (#99) will keep its vectors in pgvector. Until its migration runs `CREATE EXTENSION vector`, the extension is only installed, not used.
+- The development `docker-compose.yml` and CI still use `postgis/postgis:16-3.4` until #97 moves them to this image. The backend runs on both.
 
 ### `docker-compose.prod.yml`
 
 ```yaml
 services:
   db:
-    image: postgis/postgis:16-3.4
+    build: ./deploy/db
+    image: geogallery-db:16-3.7-pgvector-0.8.7   # a local tag naming the versions in the Dockerfile
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
@@ -275,11 +348,21 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - db_data:/var/lib/postgresql/data
+    shm_size: 1g
+    # Sized for 16 GB of RAM; see the table below for 8 GB
+    command: >-
+      postgres
+      -c shared_buffers=4GB
+      -c effective_cache_size=12GB
+      -c work_mem=32MB
+      -c maintenance_work_mem=1GB
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 5
 
   backend:
     build: ./backend
@@ -335,6 +418,18 @@ volumes:
   caddy_config:
 ```
 
+**PostgreSQL's memory.** The image's default is 128 MB of shared buffers. A quarter of the RAM, with the page cache behind it, holds a 4.5 GB database once it is warm on 16 GB. On a server with 8 GB, use these values:
+
+| Setting | 8 GB | 16 GB |
+|---|---|---|
+| `shared_buffers` | `2GB` | `4GB` |
+| `effective_cache_size` | `6GB` | `12GB` |
+| `maintenance_work_mem` | `512MB` | `1GB` |
+
+- `maintenance_work_mem` speeds up `VACUUM` and index builds.
+- `shm_size` gives parallel queries and a parallel `VACUUM` the `/dev/shm` they need. Docker's default of 64 MB is too small.
+- `random_page_cost` and `effective_io_concurrency` tell PostgreSQL that the disk is NVMe. Leave them out on a network or spinning disk.
+
 ### `deploy/Caddyfile`
 
 ```
@@ -376,7 +471,7 @@ OIDC_CLIENT_SECRET=<Logto App secret>
 CAMERA_TIMEZONE=Europe/Warsaw
 ```
 
-Run `chmod 600 .env`. Because `PUBLIC_URL` is https, the backend refuses to start with the dev OIDC secret or `minioadmin` credentials, so a forgotten value fails loudly.
+Run `chmod 600 .env` and keep a copy in your password manager. Because `PUBLIC_URL` is https, the backend refuses to start with the dev OIDC secret or `minioadmin` credentials, so a forgotten value fails loudly.
 
 ---
 
@@ -436,8 +531,8 @@ docker compose up -d --build
 
 There are three layers:
 
-1. **Hetzner server backups** (enabled in §4). Daily, 7 kept. They are crash-consistent, so treat them as the "restore the whole box" option.
-2. **Nightly `pg_dump` to Object Storage.** This is the backup to rely on for the database.
+1. **The provider's backups of the whole disk.** Hetzner's server backups (enabled in §4) run daily and keep 7. Hostinger [backs up](https://www.hostinger.com/support/1583232-how-to-back-up-or-restore-a-vps-at-hostinger/) weekly and keeps two; daily backups are a paid option. They copy a running PostgreSQL, so a restored copy starts as after a power cut: PostgreSQL replays its write-ahead log, which normally works. Treat them as the way back for the server's files, such as `.env`, the compose file and the certificate.
+2. **Nightly `pg_dump` to Object Storage.** This is the backup to rely on for the database, and it restores on any server.
 3. **Media.** See the note in §3: keep the originals elsewhere, or mirror the bucket.
 
 `/srv/geogallery/backup.sh`:
@@ -453,13 +548,13 @@ rclone copy "$f" hetzner:geogallery-<you>-backups/db/
 find backups -name '*.dump' -mtime +14 -delete
 ```
 
-Configure the `hetzner` remote with `rclone config` as the `deploy` user. Then add the job with `crontab -e`:
+Configure the `hetzner` remote with `rclone config` as the `deploy` user. To check how fast the server reaches the bucket, copy a 100 MB file of random bytes to the backups bucket and back with `rclone copy -P`, then delete it. Then add the job with `crontab -e`:
 
 ```
 30 3 * * * /srv/geogallery/backup.sh >> /srv/geogallery/backups/backup.log 2>&1
 ```
 
-**Expire old dumps after 30 days.** The privacy policy promises that deleted data leaves the backups within 30 days. The script deletes local dumps after 14 days, and Hetzner keeps its server backups for 7. The copies in the bucket need a lifecycle rule. Save this as `lifecycle.json`:
+**Expire old dumps after 30 days.** The privacy policy promises that deleted data leaves the backups within 30 days. The script deletes local dumps after 14 days. Hetzner keeps its server backups for 7 days, and Hostinger's two weekly backups are at most about two weeks old. A provider snapshot falls under the same promise: Hostinger keeps one and deletes it after a day, while Hetzner keeps snapshots until you delete them, so delete them within 30 days. The copies in the bucket need a lifecycle rule. Save this as `lifecycle.json`:
 
 ```json
 {
@@ -486,7 +581,7 @@ aws s3api get-bucket-lifecycle-configuration --bucket geogallery-<you>-backups \
 
 Leave versioning off on this bucket: with versioning on, an expired dump only becomes a noncurrent version and stays stored. If you mirror the media bucket (§3), use `rclone sync`, which deletes files from the mirror that were deleted in GeoGallery. `rclone copy` keeps them forever.
 
-**Test a restore once.** Load a dump into a scratch database: `docker compose exec db createdb -U geogallery restore_test`, then `pg_restore` into it.
+**Test a restore once**, and again after a move to another server (§13). Load a dump into a scratch database: `docker compose exec db createdb -U geogallery restore_test`, then `pg_restore` into it.
 
 ---
 
@@ -500,22 +595,237 @@ docker compose up -d --build
 docker image prune -f
 ```
 
+Take a provider snapshot as well before a risky change, such as a new PostGIS image, an Ubuntu release upgrade or a large migration.
+
 Bulk ingest on the server:
 
 ```bash
 rsync -av --progress ~/Pictures/trip/ deploy@geo.example.com:/srv/geogallery/ingest/
-ssh deploy@geo.example.com 'cd /srv/geogallery && docker compose exec backend ./server scan'
+ssh deploy@geo.example.com 'cd /srv/geogallery && docker compose exec backend ./server scan --user <id>'
 ```
+
+`docker compose exec backend ./server users` lists the user IDs.
 
 ---
 
-## 13. CI and deployments (GitHub Actions)
+## 13. Moving to another server
+
+A move copies the database once, by dump and restore. The buckets, Logto and the domain stay where they are, so sign-in, CORS and presigned URLs need no change; only the DNS records change. Sessions and API tokens are database rows, so users stay signed in.
+
+In the commands below, `OLD` and `NEW` are `deploy@<old-ipv4>` and `deploy@<new-ipv4>`, set in your laptop's shell.
+
+### What moves
+
+Everything that moves sits in `/srv/geogallery`, the `deploy` user's home and two Docker volumes. Part of it is in no repository, so list it on the old server first:
+
+```bash
+cd /srv/geogallery
+git log -1 --oneline && git status --short   # the commit to move on; files git does not track
+crontab -l; docker compose ps; docker volume ls
+```
+
+| What | Where on the old server | On the new one |
+|---|---|---|
+| Database | `geogallery_db_data` volume | Dump and restore at the cutover |
+| Secrets and settings | `.env` | Copy unchanged, `chmod 600` |
+| Compose file, Caddy config and database image | `docker-compose.prod.yml`, `deploy/Caddyfile`, `deploy/db/Dockerfile`, unless committed | Copy; size the `db` settings to the new RAM (§8) |
+| Backup job | `backup.sh`, its crontab line, `~/.config/rclone/rclone.conf` | Copy; move the cron line at the cutover |
+| Deploy script | `deploy.sh` (§14), if it exists | Copy |
+| TLS certificate and ACME account | `geogallery_caddy_data` volume | Copy, so the new server shows a valid certificate from its first request |
+| Log retention | `/etc/systemd/journald.conf.d/10-retention.conf`, `/etc/docker/daemon.json` | Recreate (§7) |
+| SSH access | `~deploy/.ssh/authorized_keys` | Your keys, and the CI key line if `deploy.sh` exists |
+| Files waiting for a scan | `ingest/` | Copy only if it holds any |
+
+Old dumps in `backups/` stay behind; they go with the old server.
+
+### 1. Prepare the new server
+
+Set it up as §4 and §7 describe. Clone the repository and check out the commit the old server runs: newer code waits until after the move, so no migration runs during it.
+
+Before any personal data reaches the new server, update `frontend/public/privacy.html` §4 for a new provider. Deploy that to the old server as an ordinary update; that commit is then the one both servers run.
+
+### 2. Copy the server's own files and the certificate
+
+`scp -3` relays between the two servers through your laptop. The real Caddyfile waits on the new server as `Caddyfile.prod`:
+
+```bash
+ssh $NEW 'mkdir -p /srv/geogallery/backups /srv/geogallery/deploy/db ~/.config/rclone'
+scp -3 $OLD:/srv/geogallery/{.env,docker-compose.prod.yml,backup.sh} $NEW:/srv/geogallery/
+scp -3 $OLD:/srv/geogallery/deploy/db/Dockerfile $NEW:/srv/geogallery/deploy/db/
+scp -3 $OLD:/srv/geogallery/deploy/Caddyfile $NEW:/srv/geogallery/deploy/Caddyfile.prod
+scp -3 $OLD:.config/rclone/rclone.conf $NEW:.config/rclone/
+ssh $NEW 'chmod 600 /srv/geogallery/.env ~/.config/rclone/rclone.conf'
+```
+
+Then size the `db` settings in the copied compose file to the new server's RAM (§8). Copy the certificate as well. The archive holds its private key, so delete it on both servers afterwards:
+
+```bash
+ssh $OLD 'docker run --rm -v geogallery_caddy_data:/data:ro -v /srv/geogallery/backups:/out alpine tar czf /out/caddy_data.tgz -C /data .'
+scp -3 $OLD:/srv/geogallery/backups/caddy_data.tgz $NEW:/srv/geogallery/backups/
+ssh $NEW 'docker volume create geogallery_caddy_data && docker run --rm -v geogallery_caddy_data:/data -v /srv/geogallery/backups:/in:ro alpine tar xzf /in/caddy_data.tgz -C /data'
+ssh $OLD 'rm /srv/geogallery/backups/caddy_data.tgz'; ssh $NEW 'rm /srv/geogallery/backups/caddy_data.tgz'
+```
+
+Compose warns that it did not create that volume, then uses it. If the cutover is weeks away, copy the certificate again just before it: the new server cannot renew it while DNS points at the old one.
+
+### 3. Rehearse on a copy of the live database
+
+A rehearsal is optional, but it makes the cutover repeat steps that already worked, and it measures the downtime instead of guessing it.
+
+**Block writes first.** The copy uses the real bucket: a delete there removes a real original, and an upload leaves an object that no production row knows. For the rehearsal, `deploy/Caddyfile` on the new server refuses everything but reads and sign-in:
+
+```
+{$SITE_DOMAIN} {
+	@writes {
+		not method GET HEAD
+		not path /api/auth/*
+	}
+	respond @writes "Rehearsal copy: read-only" 403
+	encode zstd gzip
+	reverse_proxy frontend:80
+}
+```
+
+**Dump, copy and restore, timing each step.** The old server keeps serving meanwhile.
+
+```bash
+# laptop
+ssh $OLD 'cd /srv/geogallery && time docker compose exec -T db pg_dump -U geogallery -Fc geogallery > backups/rehearsal.dump'
+time scp -3 $OLD:/srv/geogallery/backups/rehearsal.dump $NEW:/srv/geogallery/backups/
+
+# new server, in /srv/geogallery
+docker compose up -d db
+docker compose exec -T db sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" -T template0 "$POSTGRES_DB"'
+time docker compose exec -T -e PGOPTIONS='-c maintenance_work_mem=2GB' db \
+  sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --exit-on-error --single-transaction' < backups/rehearsal.dump
+time docker compose exec -T db sh -c 'vacuumdb -U "$POSTGRES_USER" -d "$POSTGRES_DB" --analyze-only'
+```
+
+- On the database's first start, wait until `docker compose logs db` shows `PostgreSQL init process complete` before the `dropdb`. Until then the image is still creating that database.
+- An empty database made from `template0` lets the dump create its own extensions, PostGIS at the image's version among them.
+- `--single-transaction` makes the restore all or nothing.
+- The analyze gives the planner the statistics that a dump does not carry.
+
+**Start and look.** Run `docker compose up -d --build`, then `docker compose logs -f backend` until the migrations report no change, OIDC discovery succeeds and the backend listens. Check both addresses from your laptop, without touching DNS. Run the second check from the old server if your laptop has no IPv6:
+
+```bash
+curl -fsS --resolve geo.example.com:443:<new-ipv4> https://geo.example.com/api/health
+curl -fsS --resolve 'geo.example.com:443:[<new-ipv6>]' https://geo.example.com/api/health
+```
+
+For the browser, add `<new-ipv4> geo.example.com` to your laptop's `/etc/hosts` and open a private window. The developer tools should show the new server's address as the remote address. Then check:
+
+- You are signed in, or can sign in: the session came with the database.
+- The map, a trip's gallery, a 360° photo and a video all load.
+- The Checks page runs, and Admin → Storage shows the old server's totals.
+- An upload or a delete answers 403.
+
+Remove the `/etc/hosts` line again. The four timings, plus about ten minutes, are the cutover's downtime. Until then, stop the backend and frontend on the new server: `docker compose stop backend frontend`.
+
+### 4. A day before the cutover
+
+- At Namecheap, lower the TTL of `geo`'s A and AAAA records to 5 minutes.
+- Tell your users when the app will be away.
+- On the new server, put the real Caddyfile back and restart Caddy, which otherwise keeps refusing writes: `cp deploy/Caddyfile.prod deploy/Caddyfile && docker compose restart caddy`.
+- Check that `git log -1` names the same commit on both servers.
+
+### 5. Cutover
+
+The cutover repeats the rehearsal on a frozen database. Nothing is written anywhere between stopping the old server's backend and switching DNS, so the database and the bucket stay in step.
+
+1. **Freeze the old server.** Save and stop its nightly backup, then stop the app. Caddy then answers 502:
+
+   ```bash
+   cd /srv/geogallery
+   crontab -l > backups/crontab.saved && crontab -r
+   docker compose stop backend frontend
+   ```
+
+2. **Take the final dump** on the old server: `docker compose exec -T db pg_dump -U geogallery -Fc geogallery > backups/final.dump`, then `sha256sum backups/final.dump`.
+3. **Restore it on the new server** as in the rehearsal, with `final.dump` and with the backend and frontend stopped there. `sha256sum` must print the same hash on both servers.
+4. **Compare counts.** Save this as `counts.sql` on both servers and run `docker compose exec -T db psql -U geogallery -d geogallery < counts.sql`. Every line must match:
+
+   ```sql
+   SELECT 'media' AS t, count(*) AS n, coalesce(sum(size_bytes), 0) AS bytes FROM media
+   UNION ALL SELECT 'gps_tracks', count(*), 0 FROM gps_tracks
+   UNION ALL SELECT 'users', count(*), 0 FROM users
+   UNION ALL SELECT 'albums', count(*), 0 FROM albums
+   UNION ALL SELECT 'challenges', count(*), 0 FROM challenges
+   UNION ALL SELECT 'migration', max(version), 0 FROM schema_migrations;
+   ```
+
+5. **Start the new server** with `docker compose up -d`, and check `/api/health` over both addresses with `curl --resolve`, as in the rehearsal.
+6. **Switch DNS.** At Namecheap, point `geo`'s A record at the new IPv4 and its AAAA record at the new IPv6. If the new server has no IPv6, delete the AAAA record instead.
+7. **Forward stragglers (optional).** Some resolvers ignore the TTL and keep sending browsers to the old server for a while. Its Caddy can pass them on. Put this in its `deploy/Caddyfile`, run `docker compose restart caddy`, and leave it for a day:
+
+   ```
+   {$SITE_DOMAIN} {
+   	reverse_proxy https://<new-ipv4> {
+   		transport http {
+   			tls_server_name {$SITE_DOMAIN}
+   		}
+   	}
+   }
+   ```
+
+8. **Smoke test through real DNS**, once `dig +short geo.example.com A @1.1.1.1` and `dig +short geo.example.com AAAA @1.1.1.1` print the new addresses:
+   - You are signed in, or can sign in.
+   - `curl -6 -fsS https://geo.example.com/api/health` answers, from a network with IPv6 or from the old server.
+   - Admin → Storage shows the totals from before the freeze.
+   - A flat photo, a 360° photo and a video load.
+   - A small test photo uploads, shows on the map and deletes.
+   - The Checks page runs, and `docker compose logs --since 15m backend` shows no errors.
+9. **Back up from the new server.** Run `./backup.sh` once and find its dump in the backups bucket. Then add the line from the old server's `crontab.saved` with `crontab -e`.
+10. **CI.** If the deploy workflow (§14) is set up, replace the `DEPLOY_KNOWN_HOSTS` variable with `ssh-keyscan geo.example.com` of the new server, whose host key is new.
+11. **Decide go or no-go within the hour**, before people start writing.
+
+### Rollback
+
+Until the DNS change, rolling back is one command on the old server. After it, every write on the new server would have to be carried back, which is why go or no-go comes within the hour.
+
+- **Before the DNS change:** on the old server, run `docker compose start backend frontend && crontab backups/crontab.saved`. Nothing is lost, and the new server's copy is discarded.
+- **After the DNS change, before anyone writes:** point the A and AAAA records back at the old server, restore its Caddyfile if it forwards, and start it as above.
+- **After people wrote on the new server:** stop its backend, dump its database and restore that on the old server the same way. New uploads are in the bucket either way. Deletes made on the new server have removed their objects for good.
+
+### Retiring the old server
+
+Keep the old server for 14 days without trouble and one restore test of a dump the new server made (§11). Then:
+
+- Delete it at its provider, with its backups, snapshots, firewall and any IP address left over.
+- Keep both buckets and the S3 credentials: the new server uses them.
+- Remove its host key from your laptop's `~/.ssh/known_hosts`.
+- Update `frontend/public/privacy.html` §4 if the old provider no longer processes anything.
+- Optionally rotate the S3 credentials: generate a new pair, update `.env` and the rclone configuration on the new server, run `docker compose up -d`, then delete the old pair.
+
+### Switching a database to this image
+
+The hosted instance runs the `deploy/db` image of §8. A database that the older `postgis/postgis:16-3.4` image created, such as a development database or a server set up earlier, needs two steps before it runs on that image.
+
+**1. Drop the unused tiger geocoder.** The `16-3.4` image's init script created `postgis_tiger_geocoder` in the database, and `16-3.7` no longer ships it. GeoGallery does not use it, but a dump that names it fails to restore into `16-3.7` with `--exit-on-error`. Drop it after a backup; no `CASCADE` is needed:
+
+```bash
+cd /srv/geogallery && ./backup.sh
+docker compose exec -T db psql -U geogallery -d geogallery -v ON_ERROR_STOP=1 \
+  -c 'DROP EXTENSION postgis_tiger_geocoder' -c 'DROP SCHEMA tiger_data, tiger'
+```
+
+The dumps then restore into either image.
+
+**2. Rebuild under the new image.** It stays on PostgreSQL 16, but glibc moves from 2.31 to 2.41, which can change how text sorts, and PostGIS moves from 3.4 to 3.7.
+- The tested way is a dump and restore into an empty database on the new image, as in "3. Rehearse" above. A move does this anyway. The restore creates PostGIS at the image's version and builds every index anew under the new glibc.
+- In place, the image is switched under the existing volume, and then the database needs `REINDEX DATABASE`, `ALTER DATABASE … REFRESH COLLATION VERSION` and `ALTER EXTENSION postgis UPDATE`. These steps are untested here; #97 rehearses them before a development database relies on them.
+
+A rollback from a `16-3.7` server to one still on `16-3.4` restores a dump into an older PostGIS. That is a downgrade, so rehearse it if you want that path.
+
+---
+
+## 14. CI and deployments (GitHub Actions)
 
 The plan is in three stages, each more automated than the last:
 
 | Stage | What runs | Trigger |
 |---|---|---|
-| A | Tests, lint and build | every push and PR (automatic) |
+| A (built) | Tests, lint, build and E2E | every push to `main` and every PR (automatic) |
 | B | Deploy: SSH to the server, which pulls, builds and restarts | pushing a `v*` tag, or the manual **Run workflow** button |
 | C (later) | Build images in CI, push to the GitHub container registry (`ghcr.io`), the server only pulls | when on-server builds become too slow |
 
@@ -527,54 +837,7 @@ The plan is in three stages, each more automated than the last:
 
 ### A. `.github/workflows/ci.yml`
 
-```yaml
-name: ci
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-permissions:
-  contents: read
-
-jobs:
-  backend:
-    runs-on: ubuntu-latest
-    services:
-      db:
-        image: postgis/postgis:16-3.4
-        env:
-          POSTGRES_DB: geogallery_test
-          POSTGRES_USER: geogallery
-          POSTGRES_PASSWORD: geogallery
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U geogallery" --health-interval 5s --health-retries 20
-    env:
-      TEST_DATABASE_URL: postgres://geogallery:geogallery@localhost:5432/geogallery_test?sslmode=disable
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: cd backend && go vet ./... && go test ./...
-
-  frontend:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: cd frontend && npm ci && npm run lint && npm run test && npm run build
-```
-
-The job runs on the runner itself, not in a container, so it reaches the `db` service on `localhost` through the `ports` mapping. The handler tests read the database from `TEST_DATABASE_URL`. The `geogallery` user is a superuser in the PostGIS image, so `testdb` may create its throwaway databases.
+Built. It runs the `Backend`, `Frontend` and `E2E` jobs on every pull request and every push to `main`; AGENTS.md (Testing → CI) describes them.
 
 ### B. On-demand deployment over SSH
 
@@ -624,7 +887,7 @@ command="/srv/geogallery/deploy.sh",no-port-forwarding,no-agent-forwarding,no-X1
 **4. On GitHub**, create an environment under **Settings → Environments → New environment** named `production`. Optionally restrict it to the `main` branch and `v*` tags under **Deployment branches and tags**. Add to it:
 - Secret `DEPLOY_SSH_KEY`: the contents of the private key file `ci-deploy`.
 - Variable `DEPLOY_HOST`: `geo.example.com`.
-- Variable `DEPLOY_KNOWN_HOSTS`: the output of `ssh-keyscan geo.example.com`. Compare its fingerprints with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server.
+- Variable `DEPLOY_KNOWN_HOSTS`: the output of `ssh-keyscan geo.example.com`. Compare its fingerprints with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server. After a move to another server, scan it again (§13).
 
 Only jobs that name the `production` environment can read these values; `ci` cannot.
 
@@ -679,11 +942,11 @@ The server then only pulls images, so deploys take seconds and rollbacks only ch
 
 ---
 
-## 14. Known gaps to fix in the repo
+## 15. Known gaps to fix in the repo
 
 These are not blockers for a first deployment, but they are worth fixing:
 
-1. **`docker-compose.yml` is development-only.** It hard-codes `S3_ENDPOINT` and depends on MinIO. `docker-compose.prod.yml` (§8) works around both. Commit it, together with `deploy/Caddyfile`.
+1. **`docker-compose.yml` is development-only.** It hard-codes `S3_ENDPOINT` and depends on MinIO. `docker-compose.prod.yml` (§8) works around both. Commit it, together with `deploy/Caddyfile` and `deploy/db/Dockerfile` (#97), so that the next move starts from git. The hosted instance's copies still exist only on its server. Once git tracks one of these paths, `git pull` on the server refuses to overwrite the untracked copy there, so move that copy aside first.
 2. **nginx timeouts for large uploads.**
    - By default nginx buffers the whole request body to disk before it proxies.
    - It waits only 60 s (`proxy_read_timeout`) for the backend's response.

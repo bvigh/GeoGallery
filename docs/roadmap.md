@@ -65,7 +65,7 @@ Mostly frontend. Small enough to ship as two or three bundled PRs.
 
 360° is the owner's decision (#27). Ingest still makes a first guess, but a manual choice always wins. #28 is built: the guess no longer reads the file name, whose keywords ("360" in a date or a counter, a phone's "PANO") made 28 flat photos and 1 flat video 360° on one real library. A photo's XMP (`GPano:ProjectionType`) decides when it names a projection, then a 2:1 frame of at least 3000 px, now within 1%. Insta360's name and make are not used: a reframed export keeps the 360° clip's name. Stored items keep their type until #27.
 
-Data repairs on the existing deployments are operator work, not issues: the far dashcam rows, the Insta360 photos and videos, and checking Hetzner. The esoko week rollover is repaired, by correcting the two source logs and importing them again. They are tracked in local notes kept out of this repository, because they describe personal location history.
+Data repairs on the existing deployments are operator work, not issues: the far dashcam rows, the Insta360 photos and videos, and checking the hosted instance. The esoko week rollover is repaired, by correcting the two source logs and importing them again. They are tracked in local notes kept out of this repository, because they describe personal location history.
 
 ## M3: Browsing and organisation
 
