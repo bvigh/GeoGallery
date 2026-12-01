@@ -18,23 +18,24 @@ jobs:
     name: Backend
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    services:
-      postgis:
-        image: postgis/postgis:16-3.4
-        env:
-          POSTGRES_USER: geogallery
-          POSTGRES_PASSWORD: geogallery
-          POSTGRES_DB: geogallery
-        ports:
-          - 5432:5432
-        options: >-
-          --shm-size=256mb
-          --health-cmd "pg_isready -U geogallery"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A pull request's merge commit and the base it merges into, to see whether it changes deploy/db.
+          fetch-depth: 2
+      - name: Check the database image's name
+        run: deploy/db/image-name.sh
+      # Compose, not a service container: Compose pulls the image docker-compose.yml names, and builds
+      # deploy/db while that tag is not published yet. A pull request that changes deploy/db builds it in
+      # any case, so the tests run on the image its merge would publish, also under an unchanged tag.
+      - name: Start PostGIS
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- deploy/db; then
+            docker compose build --pull db
+          fi
+          docker compose up -d --wait db
       - uses: actions/setup-go@v7
         with:
           go-version-file: backend/go.mod
@@ -47,6 +48,9 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://geogallery:geogallery@localhost:5432/postgres?sslmode=disable
         run: go test ./...
+      - name: Show database logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200 db
 
   frontend:
     name: Frontend

@@ -1,6 +1,9 @@
 services:
   db:
-    image: postgis/postgis:16-3.4
+    # The database image (deploy/db). Compose pulls it from GHCR, or builds deploy/db while the tag is not
+    # published yet. deploy/db/image-name.sh checks this name.
+    image: ghcr.io/bvigh/geogallery-db:16-3.7-pgvector-0.8.7
+    build: ./deploy/db
     restart: unless-stopped
     shm_size: 256mb
     environment:
@@ -12,10 +15,13 @@ services:
     volumes:
       - db_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-geogallery}"]
+      # Over TCP: on the first start, the image creates the database on a server that listens on its socket
+      # only. start_period gives that time: failures in it do not count, and the first success ends it.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-geogallery}"]
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 60s
 
   minio:
     image: quay.io/minio/aistor/minio
