@@ -21,7 +21,7 @@ A map-based media gallery and GeoGuessr-like game for reviewing trip photos, vid
 | Map | Leaflet + OpenStreetMap |
 | Backend | Go 1.26 + chi router |
 | Auth | OIDC (go-oidc + x/oauth2), server-side sessions |
-| Database | PostgreSQL 16 + PostGIS 3.4 |
+| Database | PostgreSQL 16 + PostGIS 3.7 + pgvector (the image in `deploy/db`) |
 | Object storage | MinIO AIStore (S3-compatible, local) |
 | Migrations | golang-migrate |
 | Orchestration | Docker Compose |
@@ -98,6 +98,8 @@ npm run dev
 
 Open the invite link and sign in as `alice` / `alice`.
 
+The database runs the image in `deploy/db` (PostGIS with pgvector). Compose pulls it from GitHub's container registry; with `--build` it builds it from `deploy/db` instead. A development database that the older `postgis/postgis:16-3.4` image created needs the steps in [docs/deployment.md, "Switching a database to this image"](docs/deployment.md#switching-a-database-to-this-image) once.
+
 ## Hosting with a managed identity provider
 
 The hosted instance uses Logto Cloud. Any OIDC provider works. [docs/auth.md](docs/auth.md) has step-by-step setup for Logto, notes for other providers, and production Keycloak.
@@ -143,6 +145,7 @@ geogallery/
 │   │   ├── storage/        # S3/MinIO client
 │   │   └── testdb/         # throwaway PostGIS databases for integration tests
 │   └── migrations/         # golang-migrate SQL files
+├── deploy/db/              # the database image: PostGIS + pgvector, published to ghcr.io
 ├── deploy/keycloak/        # dev/E2E Keycloak realm (never import in production)
 ├── docs/auth.md            # identity provider setup
 ├── frontend/

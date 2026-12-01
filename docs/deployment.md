@@ -33,8 +33,8 @@ Any KVM virtual server with the following works:
 
 | Need | Why |
 |---|---|
-| x86-64 (amd64) | The database image (§8) builds on `postgis/postgis:16-3.7`, which is published for amd64 only. An ARM server, such as Hetzner's CAX line, needs another PostGIS base image, such as `imresamu/postgis`, and arm64 builds of the backend and frontend images. |
-| 4 vCPU | ffmpeg transcodes videos during upload, and the images are built on the server (§12). |
+| x86-64 (amd64) | The database image (§8) is published for amd64 only, like the `postgis/postgis:16-3.7` it builds on. An ARM server, such as Hetzner's CAX line, needs an arm64 build of `deploy/db` on another PostGIS base image, such as `imresamu/postgis`, and arm64 builds of the backend and frontend images. |
+| 4 vCPU | ffmpeg transcodes videos during upload, and the backend and frontend images are built on the server (§12). |
 | 8 GB of RAM or more | With 16 GB, PostgreSQL keeps the whole database in memory: one real library's is 4.5 GB. The Checks page and the Admin page's storage count then read `gps_tracks` from memory. |
 | 100 GB of disk or more | The disk holds the database, 14 days of dumps, Docker images and upload spools. An upload is spooled to disk 2–3 times, so the disk must hold several copies of your largest video. The media stays in the bucket. |
 | A firewall outside the server | Docker writes its own iptables rules for published ports and bypasses `ufw`. |
@@ -310,37 +310,28 @@ The development `docker-compose.yml` does not fit production:
 - The backend waits for MinIO.
 - It publishes the database and backend ports.
 
-Production therefore uses a separate compose file, and a database image of its own with pgvector. Add these files to the repository so that CI deploys them too.
+Production therefore uses a separate compose file and a Caddyfile, both kept on the server (§15). Its database runs the image that development and CI run.
 
-### `deploy/db/Dockerfile`
+### The database image
 
-```dockerfile
-FROM postgis/postgis:16-3.7
-ARG PGVECTOR_VERSION=0.8.7
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      build-essential git ca-certificates postgresql-server-dev-16 \
- && git clone --depth 1 --branch v${PGVECTOR_VERSION} \
-      https://github.com/pgvector/pgvector.git /tmp/pgvector \
- && make -C /tmp/pgvector OPTFLAGS="" \
- && make -C /tmp/pgvector install \
- && rm -rf /tmp/pgvector \
- && apt-get purge -y build-essential git postgresql-server-dev-16 \
- && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
-```
+The database runs `ghcr.io/bvigh/geogallery-db:16-3.7-pgvector-0.8.7`: PostGIS on PostgreSQL 16, with pgvector. [`deploy/db/Dockerfile`](../deploy/db/Dockerfile) builds it, and `.github/workflows/db-image.yml` publishes it to GitHub's container registry. Development (`docker-compose.yml`), CI and production run this one tag, and the server only pulls it.
+
+**The package must be public**, so that servers and CI pull it without a login. GitHub's documentation disagrees on whether a package that a workflow creates starts public or private. After the first publish, open the package (your GitHub profile → **Packages** → `geogallery-db`). If it says Private, change it under **Package settings → Danger Zone → Change visibility**. A public package cannot be made private again. Until then, CI builds the image itself and a server's `docker compose pull db` is refused.
 
 - `postgis/postgis:16-3.7` is Debian 13 with PostgreSQL 16, so a database made by the older `16-3.4` image needs no `pg_upgrade`, but it does need the steps in §13 ("Switching a database to this image").
-- pgvector is built from source at a pinned tag, so the image names its exact version. `OPTFLAGS=""` keeps the compiler from tuning the build to the CPU it was built on (pgvector's default, `-march=native`), so the image still runs when the server moves to another CPU.
+- pgvector is built from source at a pinned tag, and the build checks the commit that tag names. The image therefore names its exact version, and a tag moved upstream fails the build instead of changing what a rebuild publishes. `OPTFLAGS=""` keeps the compiler from tuning the build to the CPU it runs on (pgvector's default, `-march=native`): the image is built on GitHub's runners and runs on any x86-64 server.
 - Visual search (#99) will keep its vectors in pgvector. Until its migration runs `CREATE EXTENSION vector`, the extension is only installed, not used.
-- The development `docker-compose.yml` and CI still use `postgis/postgis:16-3.4` until #97 moves them to this image. The backend runs on both.
+- The tag names the PostGIS image the build starts from and the pgvector version. `deploy/db/image-name.sh` derives it from the Dockerfile, and CI fails when `docker-compose.yml` names another. CI builds `deploy/db` for every pull request that changes it and runs the backend's tests on that build. A merge to `main` that changes `deploy/db` publishes the image.
+- **A new version is a new tag.** Change the Dockerfile (the version, and the commit its tag names) and `docker-compose.yml` in one pull request. Once the merge has published the image, change the tag in `docker-compose.prod.yml` as well, and run `docker compose up -d db`. After a new pgvector version, also run `ALTER EXTENSION vector UPDATE` once visual search has created the extension.
+- **Fixes under the same tag.** Running the workflow by hand on `main` builds the same tag again on the newest `postgis/postgis:16-3.7`, with PostgreSQL's minor releases and Debian's fixes. `docker compose pull db && docker compose up -d db` brings them to the server. The Dockerfile refuses a base on another Debian release, whose glibc could sort text differently under an existing database.
+- Without the registry, `docker build -t ghcr.io/bvigh/geogallery-db:16-3.7-pgvector-0.8.7 deploy/db` builds the same image on the server.
 
 ### `docker-compose.prod.yml`
 
 ```yaml
 services:
   db:
-    build: ./deploy/db
-    image: geogallery-db:16-3.7-pgvector-0.8.7   # a local tag naming the versions in the Dockerfile
+    image: ghcr.io/bvigh/geogallery-db:16-3.7-pgvector-0.8.7   # the tag docker-compose.yml names
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
@@ -359,10 +350,12 @@ services:
       -c random_page_cost=1.1
       -c effective_io_concurrency=200
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # Over TCP: on the first start, the image creates the database on a server that listens on its socket only
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 60s
 
   backend:
     build: ./backend
@@ -502,7 +495,7 @@ Open the printed link and sign in. The Logto user who signs in becomes the admin
 
 ## 10. Moving existing local data (optional)
 
-Do this **instead of** the first start in §9, before the backend has run against the new database.
+Do this **instead of** the first start in §9, before the backend has run against the new database. A local database that the older `postgis/postgis:16-3.4` image created holds the tiger geocoder, which the server's image lacks: drop it before the dump, as step 1 of "Switching a database to this image" (§13) shows.
 
 ```bash
 # On your laptop: dump the local database and copy it to the server
@@ -597,6 +590,25 @@ docker image prune -f
 
 Take a provider snapshot as well before a risky change, such as a new PostGIS image, an Ubuntu release upgrade or a large migration.
 
+**Once, on a server that builds the database image itself.** A `docker-compose.prod.yml` made from this guide before the image was published (#97) builds `deploy/db` from the server's own Dockerfile, with `build: ./deploy/db` and a local tag. Git now tracks that Dockerfile, so `git pull` refuses to run while the server's untracked copy is in the way. Before the next update, once the package is public (§8), move the copy aside:
+
+```bash
+cd /srv/geogallery
+./backup.sh
+mv deploy/db/Dockerfile ~/Dockerfile.before-ghcr
+git pull
+```
+
+Then, in `docker-compose.prod.yml`, replace `db`'s `build:` and `image:` lines with the `image:` line of §8, and give its health check the `-h 127.0.0.1` and `start_period` shown there. Switch to the published image:
+
+```bash
+docker compose pull db && docker compose up -d db
+docker compose exec db psql -U geogallery -d geogallery -c 'SELECT postgis_full_version()'
+docker image rm geogallery-db:16-3.7-pgvector-0.8.7
+```
+
+`up -d db` recreates only the database, and the backend reconnects. Both images build the same pgvector on `postgis/postgis:16-3.7`, so the database needs none of §13's switching steps. `postgis_full_version()` must not say "need upgrade"; if it does, run `SELECT postgis_extensions_upgrade()` in `geogallery`. Then finish the update as above, with `docker compose up -d --build` and `docker image prune -f`.
+
 Bulk ingest on the server:
 
 ```bash
@@ -628,7 +640,7 @@ crontab -l; docker compose ps; docker volume ls
 |---|---|---|
 | Database | `geogallery_db_data` volume | Dump and restore at the cutover |
 | Secrets and settings | `.env` | Copy unchanged, `chmod 600` |
-| Compose file, Caddy config and database image | `docker-compose.prod.yml`, `deploy/Caddyfile`, `deploy/db/Dockerfile`, unless committed | Copy; size the `db` settings to the new RAM (§8) |
+| Compose file and Caddy config | `docker-compose.prod.yml`, `deploy/Caddyfile`, unless committed | Copy; size the `db` settings to the new RAM (§8). The database image comes from the registry |
 | Backup job | `backup.sh`, its crontab line, `~/.config/rclone/rclone.conf` | Copy; move the cron line at the cutover |
 | Deploy script | `deploy.sh` (§14), if it exists | Copy |
 | TLS certificate and ACME account | `geogallery_caddy_data` volume | Copy, so the new server shows a valid certificate from its first request |
@@ -649,9 +661,8 @@ Before any personal data reaches the new server, update `frontend/public/privacy
 `scp -3` relays between the two servers through your laptop. The real Caddyfile waits on the new server as `Caddyfile.prod`:
 
 ```bash
-ssh $NEW 'mkdir -p /srv/geogallery/backups /srv/geogallery/deploy/db ~/.config/rclone'
+ssh $NEW 'mkdir -p /srv/geogallery/backups ~/.config/rclone'
 scp -3 $OLD:/srv/geogallery/{.env,docker-compose.prod.yml,backup.sh} $NEW:/srv/geogallery/
-scp -3 $OLD:/srv/geogallery/deploy/db/Dockerfile $NEW:/srv/geogallery/deploy/db/
 scp -3 $OLD:/srv/geogallery/deploy/Caddyfile $NEW:/srv/geogallery/deploy/Caddyfile.prod
 scp -3 $OLD:.config/rclone/rclone.conf $NEW:.config/rclone/
 ssh $NEW 'chmod 600 /srv/geogallery/.env ~/.config/rclone/rclone.conf'
@@ -799,21 +810,53 @@ Keep the old server for 14 days without trouble and one restore test of a dump t
 
 ### Switching a database to this image
 
-The hosted instance runs the `deploy/db` image of §8. A database that the older `postgis/postgis:16-3.4` image created, such as a development database or a server set up earlier, needs two steps before it runs on that image.
+Development, CI and the hosted instance run the database image of §8. A database that the older `postgis/postgis:16-3.4` image created, such as a development database or a server set up from an earlier version of this guide, needs the steps below once. It stays on PostgreSQL 16, so there is no `pg_upgrade`. But glibc moves from 2.31 to 2.41, which can change how text sorts, and PostGIS moves from 3.4 to 3.7.
 
-**1. Drop the unused tiger geocoder.** The `16-3.4` image's init script created `postgis_tiger_geocoder` in the database, and `16-3.7` no longer ships it. GeoGallery does not use it, but a dump that names it fails to restore into `16-3.7` with `--exit-on-error`. Drop it after a backup; no `CASCADE` is needed:
+There are two ways:
+- **Dump and restore** into an empty database on the new image, as in "3. Rehearse" above. A move does this anyway. The restore creates PostGIS at the image's version and builds every index anew under the new glibc. Only step 1 below is needed first.
+- **In place:** the new image starts on the existing volume, and steps 2 and 3 rebuild what depends on the old versions.
+
+The in-place steps were rehearsed on a copy of a development database with one real library (4.4 GB). They took about a minute, almost all of it the index rebuild. Before the rebuild, `amcheck` found GeoGallery's indexes still in order under the new glibc, but one of the tiger geocoder's was not. Afterwards every B-tree index passed, the backend's tests passed against the server, and a dump restored into the new image with `--exit-on-error`.
+
+The commands are a server's, run in `/srv/geogallery`. On a development machine, run them in the repository, back up with the `pg_dump` of §10 instead of `./backup.sh`, and stop and start the natively run backend instead of the `backend` service. `docker-compose.yml` already names the new image.
+
+**1. Drop the unused tiger geocoder.** The `16-3.4` image's init script created `postgis_tiger_geocoder` in the database and in `template_postgis`, a template database the image makes for itself. `16-3.7` no longer ships it. GeoGallery does not use it, but a dump that names it fails to restore into the new image with `--exit-on-error`. No `CASCADE` is needed, and the drop works before and after the switch:
 
 ```bash
-cd /srv/geogallery && ./backup.sh
-docker compose exec -T db psql -U geogallery -d geogallery -v ON_ERROR_STOP=1 \
-  -c 'DROP EXTENSION postgis_tiger_geocoder' -c 'DROP SCHEMA tiger_data, tiger'
+./backup.sh
+for d in geogallery template_postgis; do
+  docker compose exec -T db psql -U geogallery -d "$d" -v ON_ERROR_STOP=1 \
+    -c 'DROP EXTENSION postgis_tiger_geocoder' -c 'DROP SCHEMA tiger_data, tiger'
+done
 ```
 
 The dumps then restore into either image.
 
-**2. Rebuild under the new image.** It stays on PostgreSQL 16, but glibc moves from 2.31 to 2.41, which can change how text sorts, and PostGIS moves from 3.4 to 3.7.
-- The tested way is a dump and restore into an empty database on the new image, as in "3. Rehearse" above. A move does this anyway. The restore creates PostGIS at the image's version and builds every index anew under the new glibc.
-- In place, the image is switched under the existing volume, and then the database needs `REINDEX DATABASE`, `ALTER DATABASE … REFRESH COLLATION VERSION` and `ALTER EXTENSION postgis UPDATE`. These steps are untested here; #97 rehearses them before a development database relies on them.
+**2. Switch the image.** Set `db`'s image in the compose file to the tag of §8, and stop the backend while step 3 rebuilds the indexes, which locks their tables:
+
+```bash
+docker compose stop backend
+docker compose pull db && docker compose up -d db
+```
+
+Until step 3 is done, every connection logs a warning that the database "has a collation version mismatch", and `CREATE DATABASE` refuses to copy `template1`, as the backend's integration tests and `scripts/e2e-reset-db.sh` do.
+
+**3. Rebuild, in every database that takes connections.** Update PostGIS and its topology extension where they are installed, rebuild every index under the new glibc, then record the new collation version:
+
+```bash
+q() { docker compose exec -T db psql -U geogallery -v ON_ERROR_STOP=1 -qAt "$@"; }
+for d in $(q -d postgres -c 'SELECT datname FROM pg_database WHERE datallowconn'); do
+  if [ "$(q -d "$d" -c "SELECT count(*) FROM pg_extension WHERE extname = 'postgis'")" = 1 ]; then
+    q -d "$d" -c 'SELECT postgis_extensions_upgrade()'
+  fi
+  q -d "$d" -c "REINDEX DATABASE $d" -c "ALTER DATABASE $d REFRESH COLLATION VERSION"
+done
+docker compose start backend
+```
+
+The topology update prints `INFO` lines and twice a warning that the attribute versions of `validatetopology_returntype` are non-monotonic; both are expected.
+
+**4. Check.** In `geogallery`, `SELECT postgis_full_version()` no longer says "need upgrade". A connection logs no warning, and `CREATE DATABASE switch_check` followed by `DROP DATABASE switch_check` works.
 
 A rollback from a `16-3.7` server to one still on `16-3.4` restores a dump into an older PostGIS. That is a downgrade, so rehearse it if you want that path.
 
@@ -827,7 +870,7 @@ The plan is in three stages, each more automated than the last:
 |---|---|---|
 | A (built) | Tests, lint, build and E2E | every push to `main` and every PR (automatic) |
 | B | Deploy: SSH to the server, which pulls, builds and restarts | pushing a `v*` tag, or the manual **Run workflow** button |
-| C (later) | Build images in CI, push to the GitHub container registry (`ghcr.io`), the server only pulls | when on-server builds become too slow |
+| C (built for the database image) | Build images in CI, push to the GitHub container registry (`ghcr.io`), the server only pulls | when on-server builds become too slow |
 
 **GitHub-hosted runners:**
 - For a public repository, the standard Linux runner (`ubuntu-latest`: 4 CPUs, 16 GB RAM) is free, without a minutes limit. A job may run up to 6 hours.
@@ -931,7 +974,9 @@ jobs:
 
 ### C. Building images in CI (later)
 
-When on-server `--build` takes too long or uses too much CPU:
+The database image already works this way (§8): `.github/workflows/db-image.yml` builds it and pushes it with plain `docker` commands and the job's `GITHUB_TOKEN`, and its package is public (§8), so CI, development machines and servers pull it without a login.
+
+When on-server `--build` of the backend and frontend takes too long or uses too much CPU:
 1. Add a job that logs in with `docker/login-action` (registry `ghcr.io`, user `${{ github.actor }}`, password `${{ secrets.GITHUB_TOKEN }}`) and builds and pushes `backend` and `frontend` with `docker/build-push-action`. The job needs `permissions: packages: write`.
 2. Tag the images `ghcr.io/bvigh/geogallery-backend:<tag>` and `ghcr.io/bvigh/geogallery-frontend:<tag>`.
 3. A new package on `ghcr.io` is private. Make both public under the package's **Package settings**, or run `docker login ghcr.io` on the server with a token that has only `read:packages`.
@@ -946,7 +991,7 @@ The server then only pulls images, so deploys take seconds and rollbacks only ch
 
 These are not blockers for a first deployment, but they are worth fixing:
 
-1. **`docker-compose.yml` is development-only.** It hard-codes `S3_ENDPOINT` and depends on MinIO. `docker-compose.prod.yml` (§8) works around both. Commit it, together with `deploy/Caddyfile` and `deploy/db/Dockerfile` (#97), so that the next move starts from git. The hosted instance's copies still exist only on its server. Once git tracks one of these paths, `git pull` on the server refuses to overwrite the untracked copy there, so move that copy aside first.
+1. **`docker-compose.yml` is development-only.** It hard-codes `S3_ENDPOINT` and depends on MinIO. `docker-compose.prod.yml` (§8) works around both. Commit it, together with `deploy/Caddyfile`, so that the next move starts from git; `deploy/db/Dockerfile` is in git since #97. The hosted instance's copies still exist only on its server. Once git tracks one of these paths, `git pull` on the server refuses to overwrite the untracked copy there, so move that copy aside first.
 2. **nginx timeouts for large uploads.**
    - By default nginx buffers the whole request body to disk before it proxies.
    - It waits only 60 s (`proxy_read_timeout`) for the backend's response.
