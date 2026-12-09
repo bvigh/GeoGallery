@@ -1,0 +1,73 @@
+name: Database image
+
+# Builds deploy/db and checks that PostGIS and pgvector load in it. On main it then publishes the image
+# under the name deploy/db/image-name.sh derives from the Dockerfile, the one docker-compose.yml names:
+# ghcr.io/bvigh/geogallery-db:<postgis/postgis tag>-pgvector-<version>. A pull request that changes
+# deploy/db is built and checked here, and CI's Backend job builds it too and runs the backend's tests
+# on it, but nothing is published before the merge.
+on:
+  pull_request:
+    paths: ['deploy/db/**', '.github/workflows/db-image.yml']
+  push:
+    branches: [main]
+    paths: ['deploy/db/**', '.github/workflows/db-image.yml']
+  # Run on main to build the same tag again on the newest postgis/postgis base: PostgreSQL minor releases
+  # and Debian fixes. The Dockerfile refuses another Debian release, so glibc never changes under the tag.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    name: Database image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # for the push on main; a pull request from a fork gets a read-only token anyway
+    steps:
+      - uses: actions/checkout@v7
+      - name: Name the image
+        id: name
+        run: |
+          image=$(deploy/db/image-name.sh)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: docker build --pull --tag "$IMAGE" --label "org.opencontainers.image.revision=$GITHUB_SHA" deploy/db
+      - name: Check PostGIS and pgvector
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          docker run -d --name db-check -e POSTGRES_PASSWORD=check "$IMAGE"
+          # The first start creates the database on a server that listens on its socket only;
+          # TCP answers once that is done.
+          for _ in $(seq 60); do docker exec db-check pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 2; done
+          sql() { docker exec db-check psql -U postgres -v ON_ERROR_STOP=1 -qAt -c "$1"; }
+          sql 'CREATE EXTENSION vector'
+          want=$(sed -n 's/^ARG PGVECTOR_VERSION=//p' deploy/db/Dockerfile)
+          got=$(sql "SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+          [ "$got" = "$want" ] || { echo "::error::pgvector $got in the image, $want in the Dockerfile"; exit 1; }
+          distance=$(sql "SELECT round(('[1,2,3]'::vector <-> '[3,2,1]'::vector)::numeric, 6)")
+          [ "$distance" = 2.828427 ] || { echo "::error::pgvector computed $distance, not 2.828427"; exit 1; }
+          echo "PostgreSQL $(sql 'SHOW server_version'), PostGIS $(sql 'SELECT postgis_lib_version()'), pgvector $got"
+      - name: Show database logs
+        if: failure()
+        run: docker logs db-check
+      # The package must be public, or servers and CI need credentials to pull it. GitHub's docs disagree on
+      # whether a package a workflow creates starts public, so check after the first publish: Package
+      # settings, Danger Zone, Change visibility. A public package cannot be made private again.
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
