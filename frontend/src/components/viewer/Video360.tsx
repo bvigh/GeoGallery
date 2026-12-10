@@ -2,12 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { Pause, Play, Volume2, VolumeX } from "lucide-react";
 import type { OrientationKeyframe } from "@/types";
+import { easeInOutCubic, interpolateKeyframes, LOOK_BLEND_MS, LOOK_HOLD_MS } from "@/lib/cameraPath";
 import { videoDecodeFailed } from "@/lib/video";
 import { listenVideoKeys } from "@/lib/videoKeys";
 import { startVideo, useVideosStartMuted } from "@/lib/videoSound";
+import { PlaybackFlash } from "./PlaybackFlash";
 import VideoDecodeNotice from "./VideoDecodeNotice";
 import ViewerHeader from "./ViewerHeader";
 import { createTapDetector } from "./gestures";
+import { usePlaybackFlash } from "./usePlaybackFlash";
 import { createSphereView } from "./sphereControls";
 import { DEFAULT_FOV } from "./sphereMath";
 import WebGLNotice, { type SphereFailure } from "./WebGLNotice";
@@ -50,55 +53,8 @@ function fmt(s: number) {
   return `${m}:${sec.toString().padStart(2, "0")}`;
 }
 
-function lerpAngle(a: number, b: number, t: number): number {
-  const delta = ((b - a) % (2 * Math.PI) + 3 * Math.PI) % (2 * Math.PI) - Math.PI;
-  return a + delta * t;
-}
-
-function interpolateKeyframes(
-  kfs: OrientationKeyframe[],
-  t: number
-): { yaw: number; pitch: number; fov: number } | null {
-  if (kfs.length === 0) return null;
-  const first = kfs[0];
-  if (t <= first.time) return { yaw: first.yaw, pitch: first.pitch, fov: first.fov };
-  const last = kfs[kfs.length - 1];
-  if (t >= last.time) return { yaw: last.yaw, pitch: last.pitch, fov: last.fov };
-
-  for (let i = 0; i < kfs.length - 1; i++) {
-    const a = kfs[i];
-    const b = kfs[i + 1];
-    if (t >= a.time && t < b.time) {
-      const alpha = (t - a.time) / (b.time - a.time);
-      return {
-        yaw: lerpAngle(a.yaw, b.yaw, alpha),
-        pitch: lerpAngle(a.pitch, b.pitch, alpha),
-        fov: a.fov + (b.fov - a.fov) * alpha,
-      };
-    }
-  }
-  return null;
-}
-
 function orientation(yaw: number, pitch: number): THREE.Quaternion {
   return new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch, yaw, 0, "YXZ"));
-}
-
-type Flash = { kind: "play" | "pause"; n: number };
-const FLASH_MS = 800;
-
-// A big play or pause icon that pops up in the middle and fades, so a tap on the video shows
-// what it did. `n` remounts it, which restarts the animation on a quick second tap.
-function usePlaybackFlash() {
-  const [flash, setFlash] = useState<Flash | null>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const show = useCallback((kind: Flash["kind"]) => {
-    clearTimeout(timer.current);
-    setFlash((prev) => ({ kind, n: (prev?.n ?? 0) + 1 }));
-    timer.current = setTimeout(() => setFlash(null), FLASH_MS);
-  }, []);
-  return [flash, show] as const;
 }
 
 const iconButton =
@@ -160,13 +116,11 @@ export default function Video360({
     // --- Keyframe automation ---
     let userOverride = false;
     let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
-    const COOLDOWN_MS = 5000;
-    const BLEND_MS = 1000;
     let blendStartTime: number | null = null;
     const blendFromQuat = new THREE.Quaternion();
     let blendFromFov = fov;
 
-    // Back on the keyframe path, blending over BLEND_MS from wherever the view is now.
+    // Back on the keyframe path, blending over LOOK_BLEND_MS from wherever the view is now.
     function resumeAutomation() {
       if (cooldownTimer) clearTimeout(cooldownTimer);
       cooldownTimer = null;
@@ -181,7 +135,7 @@ export default function Video360({
       userOverride = true;
       blendStartTime = null;
       if (cooldownTimer) clearTimeout(cooldownTimer);
-      cooldownTimer = setTimeout(resumeAutomation, COOLDOWN_MS);
+      cooldownTimer = setTimeout(resumeAutomation, LOOK_HOLD_MS);
     }
 
     const created = createSphereView(
@@ -316,10 +270,8 @@ export default function Video360({
           let alpha = 1;
           if (blendStartTime !== null) {
             const elapsed = performance.now() - blendStartTime;
-            alpha = Math.min(elapsed / BLEND_MS, 1);
-            // ease-in-out cubic
-            alpha = alpha < 0.5 ? 4 * alpha * alpha * alpha : 1 - Math.pow(-2 * alpha + 2, 3) / 2;
-            if (elapsed >= BLEND_MS) blendStartTime = null;
+            alpha = easeInOutCubic(Math.min(elapsed / LOOK_BLEND_MS, 1));
+            if (elapsed >= LOOK_BLEND_MS) blendStartTime = null;
           }
 
           view.setOrientation(
@@ -405,24 +357,6 @@ export default function Video360({
     </div>
   );
 
-  const flashIcon = flash && (
-    <div
-      key={flash.n}
-      aria-hidden="true"
-      data-testid="playback-flash"
-      data-kind={flash.kind}
-      className="pointer-events-none absolute inset-0 flex items-center justify-center"
-    >
-      <div className="rounded-full bg-black/50 p-4 text-white motion-safe:animate-[ping_0.8s_cubic-bezier(0,0,0.2,1)_forwards]">
-        {flash.kind === "play" ? (
-          <Play className="h-8 w-8" fill="currentColor" />
-        ) : (
-          <Pause className="h-8 w-8" fill="currentColor" />
-        )}
-      </div>
-    </div>
-  );
-
   const notice = glFailure ? <WebGLNotice failure={glFailure} /> : failedUrl === url && <VideoDecodeNotice />;
   // Without WebGL the video is never loaded, so there is nothing to control.
   const controlBar = glFailure !== "unavailable" && controls;
@@ -430,7 +364,7 @@ export default function Video360({
   const stage = (
     <div className="relative min-h-0 flex-1">
       <div ref={mountRef} className="absolute inset-0 overflow-hidden outline-none" tabIndex={-1} />
-      {flashIcon}
+      <PlaybackFlash flash={flash} />
       {notice}
     </div>
   );

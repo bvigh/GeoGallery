@@ -93,6 +93,55 @@ describe("keepTabInside", () => {
     expect(e.defaultPrevented).toBe(false);
     expect(document.activeElement).toBe(behind);
   });
+
+  // jsdom focuses a control in a hidden box; a browser does not. So what counts here is which
+  // control the trap picks, and that it takes the Tab at the last one a browser can reach.
+  const VISIBLE = '<button id="a">a</button><button id="b">b</button>';
+  it.each([
+    ["after the visible ones", `${VISIBLE}<div hidden><button>h</button></div>`],
+    ["before the visible ones", `<div hidden><button>h</button></div>${VISIBLE}`],
+    [
+      "on both sides, one control hidden itself and one deep in its box",
+      `<button hidden>h</button>${VISIBLE}<div hidden><p><a href="/x">h</a></p></div>`,
+    ],
+  ])(
+    "leaves out controls inside a hidden box: Tab from the last visible control wraps to the first, Shift+Tab from the first goes to the last visible one (the box %s)",
+    (_name, markup) => {
+      const { root, behind } = setup(markup);
+      const [a, b] = [root.querySelector<HTMLElement>("#a")!, root.querySelector<HTMLElement>("#b")!];
+
+      b.focus();
+      const forward = trap(root);
+      expect(forward.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(a);
+
+      const back = trap(root, true);
+      expect(back.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(b);
+
+      // From the page behind, the focus comes in on the first control a browser can focus.
+      behind.focus();
+      trap(root);
+      expect(document.activeElement).toBe(a);
+    },
+  );
+
+  it("keeps the focus where it is in a view whose only controls are in a hidden box", () => {
+    const { root } = setup('<div hidden><button id="h">h</button></div>');
+    root.focus();
+    expect(trap(root).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(root);
+  });
+
+  it("still counts a control when only something beside it is hidden", () => {
+    const { root } = setup('<button id="a">a</button><p hidden>note</p><button id="b">b</button>');
+    const [a, b] = [root.querySelector<HTMLElement>("#a")!, root.querySelector<HTMLElement>("#b")!];
+    b.focus();
+    trap(root);
+    expect(document.activeElement).toBe(a);
+    trap(root, true);
+    expect(document.activeElement).toBe(b);
+  });
 });
 
 describe("isTextField", () => {

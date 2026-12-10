@@ -5,8 +5,9 @@ import { vi } from "vitest";
 import type * as THREE from "three";
 import { VideoSoundContext } from "@/lib/videoSound";
 
-// jsdom has no media playback. Like a real element, `paused` follows these two. Undo with
-// vi.restoreAllMocks() or mockRestore().
+// jsdom has no media playback. Like a real element, `paused` follows play and pause; load does
+// nothing (jsdom's own only logs that it is not implemented). Undo with vi.restoreAllMocks() or
+// mockRestore().
 export function stubMediaPlayback() {
   const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLMediaElement) {
     Object.defineProperty(this, "paused", { value: false, configurable: true });
@@ -15,7 +16,8 @@ export function stubMediaPlayback() {
   const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (this: HTMLMediaElement) {
     Object.defineProperty(this, "paused", { value: true, configurable: true });
   });
-  return { play, pause };
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  return { play, pause, load };
 }
 
 // A render wrapper: a full-size player's videos start as `startMuted` says, as they do once
@@ -26,13 +28,17 @@ export function withVideoSound(startMuted: boolean) {
   };
 }
 
-// What the fake renderer last drew with, and the renderer's lifecycle calls in order.
+// What the fake renderer last drew with, and the renderer's lifecycle calls in order. live: the
+// renderers made and not yet given up (forceContextLoss), each of which is a WebGL context in a
+// browser; peak: the most there were at once since resetRendered().
 export const rendered: {
   count: number;
   camera: THREE.PerspectiveCamera | null;
   scene: THREE.Scene | null;
   log: string[];
-} = { count: 0, camera: null, scene: null, log: [] };
+  live: number;
+  peak: number;
+} = { count: 0, camera: null, scene: null, log: [], live: 0, peak: 0 };
 
 // Set to make the next renderers throw like three.js does without a WebGL context.
 export const fakeGL = { fail: false };
@@ -42,6 +48,8 @@ export function resetRendered() {
   rendered.camera = null;
   rendered.scene = null;
   rendered.log = [];
+  rendered.live = 0;
+  rendered.peak = 0;
   fakeGL.fail = false;
 }
 
@@ -49,8 +57,11 @@ export function resetRendered() {
 export function withFakeRenderer(actual: typeof THREE) {
   class FakeRenderer {
     domElement = document.createElement("canvas");
+    private lost = false;
     constructor() {
       if (fakeGL.fail) throw new Error("Error creating WebGL context.");
+      rendered.live++;
+      rendered.peak = Math.max(rendered.peak, rendered.live);
     }
     setPixelRatio() {}
     setSize() {}
@@ -64,6 +75,9 @@ export function withFakeRenderer(actual: typeof THREE) {
     }
     forceContextLoss() {
       rendered.log.push("renderer.forceContextLoss");
+      if (this.lost) return;
+      this.lost = true;
+      rendered.live = Math.max(0, rendered.live - 1);
     }
   }
   return { ...actual, WebGLRenderer: FakeRenderer };

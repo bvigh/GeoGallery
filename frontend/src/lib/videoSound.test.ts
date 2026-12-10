@@ -2,7 +2,7 @@ import { renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { withVideoSound } from "@/components/viewer/viewerTestUtils";
 import type { UserSettings } from "@/types";
-import { startVideo, useVideosStartMuted, videosStartMuted } from "./videoSound";
+import { isNotAllowed, startVideo, useVideosStartMuted, videosStartMuted } from "./videoSound";
 
 function settings(muted: boolean | null, defaultMuted = false): UserSettings {
   return {
@@ -97,5 +97,16 @@ describe("startVideo", () => {
     video.muted = false;
     played();
     await expect(started).resolves.toBe(false);
+  });
+});
+
+describe("isNotAllowed", () => {
+  it.each([
+    ["a NotAllowedError", new DOMException("play() needs a user gesture", "NotAllowedError"), true],
+    ["an AbortError", new DOMException("The play() request was interrupted by a call to pause()", "AbortError"), false],
+    ["a string", "NotAllowedError", false],
+    ["null", null, false],
+  ])("for %s", (_name, error, want) => {
+    expect(isNotAllowed(error)).toBe(want);
   });
 });

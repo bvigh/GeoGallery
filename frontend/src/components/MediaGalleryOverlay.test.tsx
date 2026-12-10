@@ -1,16 +1,18 @@
 import type { ComponentProps, ReactNode } from "react";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { api, ApiError } from "@/api/client";
 import { MediaGalleryOverlay } from "@/components/MediaGalleryOverlay";
 import { AuthContext } from "@/components/auth/AuthContext";
 import type { EvidenceViewProps } from "@/components/evidence/EvidenceView";
+import type { SlideshowPlayerProps } from "@/components/slideshow/SlideshowPlayer";
 import { stubMediaPlayback, withVideoSound } from "@/components/viewer/viewerTestUtils";
+import { GALLERY_SETTINGS } from "@/lib/slideshow";
 import { formatInstant } from "@/lib/time";
 import { BACK_DEPTH_KEY } from "@/lib/history";
 import { FOLLOWUP_FAILED, FOLLOWUP_FAILED_SHIFT, SHIFT_OUTCOME_UNKNOWN } from "@/lib/timeEdit";
-import type { Album, CurrentUser, MediaItem, SetTakenAtResult } from "@/types";
+import type { Album, CurrentUser, MediaItem, OrientationKeyframe, SetTakenAtResult } from "@/types";
 
 vi.mock("@/api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api/client")>();
@@ -43,6 +45,17 @@ vi.mock("@/components/evidence/EvidenceView", () => ({
   EvidenceView: (props: EvidenceViewProps) => {
     evidence.props = props;
     return <div data-testid="evidence-view" data-media={props.mediaId} />;
+  },
+}));
+
+// The latest props of the slideshow player, and how often it rendered. SlideshowPlayer.test.tsx
+// tests the player itself, which plays real media elements and draws spheres and a map of its own.
+const player = vi.hoisted(() => ({ props: null as SlideshowPlayerProps | null, renders: 0 }));
+vi.mock("@/components/slideshow/SlideshowPlayer", () => ({
+  SlideshowPlayer: (props: SlideshowPlayerProps) => {
+    player.props = props;
+    player.renders += 1;
+    return <div data-testid="slideshow-player" />;
   },
 }));
 
@@ -2179,6 +2192,321 @@ describe("MediaGalleryOverlay", () => {
         expect(screen.getByTestId("panorama")).toHaveAttribute("data-url", "https://s3.example/p1");
         expect(viewerUrls.every((url) => url === "https://s3.example/p1")).toBe(true);
       });
+    });
+  });
+
+  describe("slideshow", () => {
+    const route = { tab: "albums" as const, collectionId: "a1" };
+    const location = () => window.location.pathname + window.location.search;
+    // Five own photos a day apart: p1 to p5 in the gallery's order.
+    const five = [1, 2, 3, 4, 5].map((n) => makeItem(`p${n}`, { taken_at: `2025-06-0${n}T10:00:00Z` }));
+    const playButton = () => screen.queryByRole("button", { name: "Play slideshow" });
+    const shiftButton = () => screen.queryByRole("button", { name: "Shift times…" });
+    const playerView = () => screen.queryByTestId("slideshow-player");
+    // Every URL the server signed for an item, in order: each request gets a new one.
+    let signed: Record<string, string[]>;
+
+    function play() {
+      fireEvent.click(playButton()!);
+    }
+
+    // The player closes on the entry at index: its button, Escape and the back gesture all end here.
+    function closeShow(index: number) {
+      act(() => player.props!.onClose(index));
+    }
+
+    beforeEach(() => {
+      player.props = null;
+      player.renders = 0;
+      signed = {};
+      mockApi.listMedia.mockResolvedValue(five);
+      mockApi.getMediaUrl.mockImplementation((id: string) => {
+        const urls = (signed[id] ??= []);
+        urls.push(`https://s3.example/${id}?signature=${urls.length + 1}`);
+        return Promise.resolve(urls[urls.length - 1]);
+      });
+    });
+
+    afterEach(() => {
+      cleanup();
+      vi.restoreAllMocks();
+    });
+
+    it("offers Play slideshow once the list is in", async () => {
+      // Never over "Loading…".
+      const list = deferred<MediaItem[]>();
+      mockApi.listMedia.mockReturnValue(list.promise);
+      const many = renderOverlay();
+      expect(screen.getByText("Loading…")).toBeInTheDocument();
+      expect(playButton()).not.toBeInTheDocument();
+
+      // Several items, on one of the caller's own: in one row with "Shift times…", Play first.
+      await act(async () => list.resolve([own, shared]));
+      await findPosition("1 / 2");
+      const button = playButton()!;
+      expect(button).toHaveAttribute("type", "button");
+      expect(button).toHaveClass("touch:min-h-11", "pointer-events-auto");
+      const row = button.parentElement!;
+      expect(row).toHaveClass("flex", "max-w-full", "flex-wrap", "gap-1");
+      expect(row.children).toHaveLength(2);
+      expect(row.children[0]).toBe(button);
+      expect(row.children[1]).toBe(shiftButton());
+
+      // On another member's item as well: playing changes nothing.
+      await userEvent.keyboard("{ArrowRight}");
+      await findPosition("2 / 2");
+      expect(screen.getByText("Shared by Bob")).toBeInTheDocument();
+      expect(playButton()).toBeInTheDocument();
+
+      // Not while another list loads over this one.
+      mockApi.listMedia.mockReturnValue(deferred<MediaItem[]>().promise);
+      many.rerender(
+        <AuthContext.Provider value={me}>
+          <MediaGalleryOverlay {...many.props} params={{ album_id: "a2" }} />
+        </AuthContext.Provider>
+      );
+      expect(await screen.findByText("Loading…")).toBeInTheDocument();
+      expect(playButton()).not.toBeInTheDocument();
+      many.unmount();
+      await settleHistory();
+
+      // From one item on, also where nothing else is under the title: an own item without a
+      // date has no times to shift.
+      mockApi.listMedia.mockResolvedValue([makeItem("solo")]);
+      const one = renderOverlay();
+      await findPosition("1 / 1");
+      expect(playButton()).toBeInTheDocument();
+      expect(shiftButton()).not.toBeInTheDocument();
+      one.unmount();
+      await settleHistory();
+
+      // Nor over "No media here".
+      mockApi.listMedia.mockResolvedValue([]);
+      renderOverlay();
+      expect(await screen.findByText("No media here")).toBeInTheDocument();
+      expect(playButton()).not.toBeInTheDocument();
+    });
+
+    it("opens the player with the gallery's items in order, on the item on screen", async () => {
+      // The server's order is not the gallery's, which sorts by capture time.
+      mockApi.listMedia.mockResolvedValue([...five].reverse());
+      renderOverlay({ title: "Iceland" });
+      await findPosition("1 / 5");
+      await userEvent.keyboard("{ArrowRight}{ArrowRight}");
+      await findPosition("3 / 5");
+      expect(playerView()).not.toBeInTheDocument();
+
+      play();
+      expect(playerView()).toBeInTheDocument();
+      const props = player.props!;
+      expect(props.entries.map((entry) => entry.item.id)).toEqual(["p1", "p2", "p3", "p4", "p5"]);
+      expect(props.entries[2]).toEqual({ item: five[2] });
+      expect(props.startIndex).toBe(2);
+      expect(props.settings).toBe(GALLERY_SETTINGS);
+      expect(props.title).toBe("Iceland");
+      expect(props.currentUserId).toBe(me.id);
+    });
+
+    // A browser lets video elements that were made inside a click play with sound later on. So
+    // the player has to be mounted before the click is over, not in a render after it.
+    it("mounts the player inside the click that opens it", async () => {
+      renderOverlay();
+      await findPosition("1 / 5");
+      let mountedInClick: boolean | null = null;
+      // On the document, so it runs after React's own listener on the root, still inside the click.
+      const afterReact = () => {
+        mountedInClick = playerView() !== null;
+      };
+      document.addEventListener("click", afterReact);
+      try {
+        play();
+      } finally {
+        document.removeEventListener("click", afterReact);
+      }
+
+      expect(mountedInClick).toBe(true);
+    });
+
+    it.each([
+      ["photo", "photo" as const],
+      ["video", "video" as const],
+      ["360° photo", "photo_360" as const],
+      ["360° video", "video_360" as const],
+    ])("unmounts its own viewer under the show: a %s", async (_kind, media_type) => {
+      mockApi.listMedia.mockResolvedValue([makeItem("item", { media_type, keyframes: [] })]);
+      const { container } = renderOverlay();
+      const viewer = () => container.querySelector('img, video, [data-testid="panorama"], [data-testid="video360"]');
+      await waitFor(() => expect(viewer()).toBeInTheDocument());
+
+      play();
+      expect(playerView()).toBeInTheDocument();
+      expect(viewer()).not.toBeInTheDocument();
+
+      closeShow(0);
+      await waitFor(() => expect(viewer()).toBeInTheDocument());
+    });
+
+    it("leaves the keys to the show", async () => {
+      const { play: playVideo, pause: pauseVideo } = stubMediaPlayback();
+      const clip = makeItem("clip", { media_type: "video", taken_at: "2025-06-01T10:00:00Z" });
+      mockApi.listMedia.mockResolvedValue([clip, ...five.slice(1)]);
+      const { container, props } = renderOverlay();
+      await waitFor(() => expect(container.querySelector("video")).toHaveAttribute("src"));
+      play();
+
+      fireEvent.keyDown(document.body, { key: "ArrowRight" });
+      expect(getPosition("1 / 5")).toBeInTheDocument();
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(props.onClose).not.toHaveBeenCalled();
+      expect(playerView()).toBeInTheDocument();
+      // Space and M reach no video, and the gallery does not take them (a key it takes is
+      // cancelled): they are the show's.
+      expect(fireEvent.keyDown(document.body, { code: "Space", key: " " })).toBe(true);
+      expect(fireEvent.keyDown(document.body, { key: "m" })).toBe(true);
+      expect(playVideo).not.toHaveBeenCalled();
+      expect(pauseVideo).not.toHaveBeenCalled();
+
+      // Once the show has closed they are the gallery's again.
+      closeShow(0);
+      await waitFor(() => expect(container.querySelector("video")).toHaveAttribute("src"));
+      expect(fireEvent.keyDown(document.body, { code: "Space", key: " " })).toBe(false);
+      expect(playVideo).toHaveBeenCalledOnce();
+      fireEvent.keyDown(document.body, { key: "ArrowRight" });
+      expect(await findPosition("2 / 5")).toBeInTheDocument();
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(props.onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the show's entries when the list changes under it", async () => {
+      const keyframes = deferred<OrientationKeyframe[]>();
+      mockApi.getKeyframes.mockReturnValue(keyframes.promise);
+      const clip = makeItem("clip", { media_type: "video_360", taken_at: "2025-06-01T10:00:00Z" });
+      mockApi.listMedia.mockResolvedValue([clip, ...five.slice(1)]);
+      renderOverlay();
+      expect(await screen.findByTestId("video360")).toHaveAttribute("data-keyframes", "");
+      play();
+      const { entries } = player.props!;
+      const renders = player.renders;
+
+      // The gallery's own request for the video's keyframes answers under the show, and puts
+      // them in the gallery's list.
+      await act(async () => keyframes.resolve([{ time: 0, yaw: 0, pitch: 0, fov: 75 }]));
+      expect(player.renders).toBeGreaterThan(renders);
+      expect(player.props!.entries).toBe(entries);
+      expect(player.props!.startIndex).toBe(0);
+      expect(entries[0].item).toBe(clip);
+
+      closeShow(0);
+      expect(await screen.findByTestId("video360")).toHaveAttribute("data-keyframes", "1");
+    });
+
+    it("returns to the item the show was on", async () => {
+      await settleHistory();
+      window.history.replaceState(null, "", "/albums");
+      const { unmount } = renderOverlay({ route });
+      expect(await screen.findByRole("img", { name: "p1.jpg" })).toBeInTheDocument();
+      await waitFor(() => expect(location()).toBe("/albums/a1?item=p1"));
+
+      // While the show plays, the gallery under it keeps its place.
+      play();
+      expect(getPosition("1 / 5")).toBeInTheDocument();
+
+      closeShow(3);
+      expect(playerView()).not.toBeInTheDocument();
+      expect(getPosition("4 / 5")).toBeInTheDocument();
+      expect(await screen.findByRole("img", { name: "p4.jpg" })).toHaveAttribute("src", signed.p4[0]);
+      await waitFor(() => expect(location()).toBe("/albums/a1?item=p4"));
+      unmount();
+      await settleHistory();
+    });
+
+    // The gallery's URLs are signed for 15 minutes and a show can run for longer.
+    it.each([
+      ["the item it opened on", 0, "p1"],
+      ["another item", 1, "p2"],
+    ])("asks for a fresh URL after the show, closed on %s", async (_where, index, id) => {
+      renderOverlay();
+      expect(await screen.findByRole("img", { name: "p1.jpg" })).toHaveAttribute("src", signed.p1[0]);
+      // The next item's URL was fetched ahead.
+      await waitFor(() => expect(signed.p2).toHaveLength(1));
+      play();
+
+      closeShow(index);
+      // Not on a URL from before the show, not even until the new one is in.
+      expect(screen.queryByRole("img")).not.toBeInTheDocument();
+      expect(screen.getByText("Loading…")).toBeInTheDocument();
+      const img = await screen.findByRole("img", { name: `${id}.jpg` });
+      expect(signed[id]).toHaveLength(2);
+      expect(img).toHaveAttribute("src", signed[id][1]);
+      expect(signed[id][1]).not.toBe(signed[id][0]);
+    });
+
+    // A 360° viewer builds a renderer and loads the texture for every URL it is mounted with, and
+    // the URL from before a long show has expired.
+    it("mounts no 360° viewer on the URL from before the show", async () => {
+      mockApi.listMedia.mockResolvedValue([makeItem("pano", { media_type: "photo_360" })]);
+      renderOverlay();
+      expect(await screen.findByTestId("panorama")).toHaveAttribute("data-url", signed.pano[0]);
+      play();
+
+      viewerUrls.length = 0;
+      closeShow(0);
+      expect(await screen.findByTestId("panorama")).toHaveAttribute("data-url", signed.pano[1]);
+      expect(viewerUrls.length).toBeGreaterThan(0);
+      expect(viewerUrls.every((url) => url === signed.pano[1])).toBe(true);
+    });
+
+    // The show signs its own URLs. A request of the gallery's would only sign one that is old by
+    // the time the show closes.
+    it("asks for no URL while the show is open", async () => {
+      // The first item's URL, and the next one's fetched ahead, are still on their way.
+      mockApi.getMediaUrl.mockReturnValue(deferred<string>().promise);
+      renderOverlay();
+      await findPosition("1 / 5");
+      await waitFor(() => expect(mockApi.getMediaUrl).toHaveBeenCalledTimes(2));
+
+      play();
+      expect(mockApi.getMediaUrl).toHaveBeenCalledTimes(2);
+    });
+
+    it("stays where it was when the show's item is gone from the list", async () => {
+      const removal = deferred<void>();
+      mockApi.listMedia.mockResolvedValue(five.slice(0, 3));
+      renderOverlay({ canRemoveFromAlbum: () => true, onRemoveFromAlbum: vi.fn(() => removal.promise) });
+      await findPosition("1 / 3");
+      // The last item is still being taken out of the album when the show starts on the first.
+      await userEvent.keyboard("{ArrowRight}{ArrowRight}");
+      await findPosition("3 / 3");
+      await userEvent.click(screen.getByRole("button", { name: "Remove from album" }));
+      await userEvent.keyboard("{ArrowLeft}{ArrowLeft}");
+      await findPosition("1 / 3");
+      play();
+      await act(async () => removal.resolve());
+      expect(player.props!.entries.map((entry) => entry.item.id)).toEqual(["p1", "p2", "p3"]);
+
+      closeShow(2);
+      expect(playerView()).not.toBeInTheDocument();
+      expect(getPosition("1 / 2")).toBeInTheDocument();
+      expect(await screen.findByRole("img", { name: "p1.jpg" })).toBeInTheDocument();
+    });
+
+    it("is not closed by the show", async () => {
+      const { props } = renderOverlay();
+      await findPosition("1 / 5");
+      play();
+      closeShow(4);
+
+      expect(playerView()).not.toBeInTheDocument();
+      expect(getPosition("5 / 5")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Close gallery" })).toBeInTheDocument();
+      expect(props.onClose).not.toHaveBeenCalled();
+
+      // And it plays again, from where it is now.
+      play();
+      expect(player.props!.startIndex).toBe(4);
+      closeShow(4);
+      expect(await screen.findByRole("img", { name: "p5.jpg" })).toBeInTheDocument();
+      expect(props.onClose).not.toHaveBeenCalled();
     });
   });
 });

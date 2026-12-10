@@ -1,6 +1,6 @@
 # Slideshows — design
 
-Status: draft, 2026-11-22; its questions were settled on 2026-11-30. Nothing is built. It designs #55 ("Trip video"), whose issue asks what that should be: an automatic slideshow of a trip, an exported MP4, or something to edit and share. The answer here is a slideshow that plays in the browser, is kept in an album, is edited by one member and is watched by every member. An exported video file is left for later ("Later"). "Decisions" holds what was decided, and no question is left open.
+Status: designed on 2026-11-22; its questions were settled on 2026-11-30. Step 1 (#102) is built, and "Implementation notes" at the end lists where its code differs from this plan. Steps 2 to 4 are designed and not built. It designs #55 ("Trip video"), whose issue asks what that should be: an automatic slideshow of a trip, an exported MP4, or something to edit and share. The answer here is a slideshow that plays in the browser, is kept in an album, is edited by one member and is watched by every member. An exported video file is left for later ("Later"). "Decisions" holds what was decided, and no question is left open.
 
 ## Goal and terms
 
@@ -325,7 +325,7 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
 
 ## Phases (one PR each)
 
-1. **Step 1, gallery play and the player** (#102, M). No backend change.
+1. **Step 1, gallery play and the player** (#102, M). No backend change. Built.
 2. **Step 2, saved slideshows** (#103, L): the migration, the routes, the Albums and Trips pages, and the editor without camera paths. It needs #98's tiles for the strip and the item picker: without them, the strip would load originals.
 3. **Step 3, camera paths in the editor** (#104, M).
 4. **Step 4, music** (#105, M).
@@ -343,7 +343,66 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
 
 #55 ("Trip video") is the parent, and the four steps are its sub-issues:
 
-- #102: Step 1, play a trip or album gallery as a slideshow.
+- #102: Step 1, play a trip or album gallery as a slideshow. Built.
 - #103: Step 2, saved slideshows in albums, with an editor. It needs #98's tiles.
 - #104: Step 3, pan and zoom keyframes in the editor.
 - #105: Step 4, background music.
+
+## Implementation notes
+
+Where the code of Step 1 differs from or adds to the plan above. `CLAUDE.md` documents the current behaviour.
+
+**Preloading**
+- Only the next entry is prepared in full. The one after it is warmed: its URL and a 360° video's keyframes are fetched and a photo's bytes download, but nothing is decoded and no video element is made. Two entries in full would mean three video decoders and four decoded photos at a crossfade; a 72-megapixel photo is about 290 MB decoded.
+- A show uses two `<video>` elements for its whole length, one playing and one sought ahead. They are made and `load()`-ed inside the click that opens the show, and `load()`-ed again while idle in every later click, tap or key of the viewer, which is what should let Safari play the later videos with sound.
+- A 360° photo is loaded ahead but not decoded with `img.decode()`: the texture upload decodes it anyway, and that happens under black.
+- A flat photo that loaded but whose `decode()` was refused is shown all the same, decoded as it is painted, as the gallery shows it. Only a photo that does not load at all fails.
+- A video counts as prepared when it has a frame at its clip's start, or when the browser says it will load no more by itself (`suspend`), as an iPhone does before `play()`. Such a slide is black until it plays.
+- A whole video is never sought to 0.
+- Flat photos and videos load without CORS and 360° ones with it, as the gallery's viewers load them. Two URLs signed in the same second are the same string, so a show that asked for a flat photo in CORS mode would be answered from the copy the gallery cached without the header.
+- A slide that failed while it was prepared ahead is tried once more at its turn, on a new URL, after the slide before it has gone. Three items in a row that cannot be loaded pause the show.
+- A URL's age counts from when it was asked for. A playing video whose URL expires gets a new one at the same time: when it errors, when it waits 8 s for data on a URL older than 10 minutes, or when the show resumes on such a URL.
+
+**Clock and transitions**
+- A clip ends in the engine's own frame: it reads `currentTime` on every animation frame and pauses the video in the frame that reaches the end. `requestVideoFrameCallback` and `timeupdate` are not used. One reader of the clock cannot advance twice, and a display frame is as fine as a video frame callback.
+- A hidden tab pauses the show, because animation frames stop there while a video would play on. Shown again, the show resumes by itself, unless the user had paused it.
+- The user's steps (keys, buttons, swipe, a click on the progress bar) are cuts. Only an advance by the clock fades.
+- A pause or a step during a fade finishes the fade at once. The clock, the camera path and the video stop exactly; a half-second dissolve does not stay on screen half done.
+- When the next slide is not ready, the slide before it fades to black and the show waits there with the spinner. The picture on screen is never one entry's under another's counter and date.
+- A crossfade is part of the incoming slide's time. A fade through black adds a quarter of a second after the outgoing slide. The first slide of a show fades in from black.
+- A video that is paused or played from outside the page (a headset key, a phone call) pauses or resumes the show.
+
+**The player**
+- A swipe steps on flat slides only. On a 360° slide a drag looks around, so stepping there is the arrow keys and the bar.
+- After a drag on a 360° photo the automatic turn goes on from where the viewer looked. A path or a 360° video's keyframes blend back, as in the gallery.
+- A resume ends the 5 s hold after a drag at once. While the show is paused the hold does not run, so a paused viewer looks around for as long as they like.
+- A browser that refuses to play a video with sound leaves the show paused on a Play button. Gallery play is always opened by a click, so this is rare; the show is never muted by itself.
+- A lost WebGL context is a failed slide: the notice for 3 s, then the next entry.
+- The info line is at the top left, apart from the bar, and stays when the bar hides. The button that hides it is in the bar.
+- The bar also comes back for its 3 s on the viewer's own keys (a step, Space, M) and on Tab, not only on pointer movement: where a step led and whether the sound is on are shown there.
+- The progress bar is one bar with separators between the entries up to 100 entries; beyond that it is plain, and a click still lands on the entry under it. Home and End on it go to the first and last entry.
+- "Play again" starts at the entry the show was opened on. The map's line starts at the lowest entry shown.
+- Arrow keys do not repeat while held.
+- The wake lock is given up after a minute on one slide that does not load, and asked for again when the tab is shown again.
+- The field of view of a 360° keyframe is limited where the view is set (`SphereView.setFov`), not in `cameraPath.ts`.
+
+**The corner map**
+- The entries' dots are circles on one canvas, in the gallery's colours, and only the current entry is the gallery's green marker. A fly then moves one canvas instead of one element per item. The dots take no click and no focus.
+- Leaflet's own keyboard handling is off on this map and the map is no stop for Tab, so the arrow keys step the show after a click on the map.
+
+**Outside the player**
+- `listenVideoKeys` also prevents the default of the Space keyup after a keydown it handled: Firefox clicks a focused button on that keyup, which would toggle twice. This reaches every full-size player.
+- `keepTabInside` leaves out controls inside a `[hidden]` box. The mini map keeps its corner buttons in one while it is hidden, and they were counted as the last control.
+- When a show closes, the gallery drops the URLs it had cached: they have no age, and a long show outlives their 15 minutes.
+- The types of an entry and of the settings are in `types/index.ts` under the stored names of Step 2 (`duration_s`, `clip_start_s`, `clip_end_s`, `sound`, `motion`; `photo_s`, `transition`, `auto_motion`, `video_sound`, `trail`). The player already honours them, though gallery play sets none.
+- An E2E spec (`slideshow.e2e.ts`) plays a served trip in Chromium: the automatic zoom, Space, the advance by the clock, a video without controls to its end, and the return to the gallery by Escape and by back.
+
+**Not yet tried on real devices**
+
+Vitest runs the show on stubbed media and the E2E spec in desktop Chromium. These were not tried:
+- Safari on an iPhone and a Mac: whether the second and third video of a show play with sound, whether a video sought ahead has a frame before `play()`, full screen and Escape there, and the wake lock in Low Power Mode.
+- Firefox: Space with the focus on a bar button toggles once.
+- Two 8K HEVC 360° videos in a row on a phone.
+- A video longer than 15 minutes, and a show paused for longer than that on a video.
+- The automatic zoom's look on a 72-megapixel photo, and how long black lasts before a 72-megapixel 360° photo.
+- A trip of 2,000 located items on the corner map.
