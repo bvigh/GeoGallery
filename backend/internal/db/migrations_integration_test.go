@@ -895,3 +895,97 @@ func TestMigration000017_MediaSizeBytes(t *testing.T) {
 	migrateTo(t, m, 17)
 	assertSizeBytes()
 }
+
+// Migration 18 adds media_derivative (an item's tile and preview) and ml_task (the derive queue),
+// both going with their item, and nothing for the existing rows: `server backfill-derivatives`
+// queues them.
+func TestMigration000018_MediaDerivatives(t *testing.T) {
+	dsn := testdb.NewEmpty(t)
+	m := newMigrator(t, dsn)
+	migrateTo(t, m, 6)
+	seedLegacyData(t, dsn)
+	migrateTo(t, m, 17)
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		assert.False(t, tableExists(ctx, t, conn, "media_derivative"))
+		assert.False(t, tableExists(ctx, t, conn, "ml_task"))
+	})
+
+	migrateTo(t, m, 18)
+	pgErr := func(err error) *pgconn.PgError {
+		t.Helper()
+		var e *pgconn.PgError
+		require.True(t, errors.As(err, &e), "%v", err)
+		return e
+	}
+	assertTables := func() {
+		withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+			var media string
+			require.NoError(t, conn.QueryRow(ctx, `SELECT id::text FROM media`).Scan(&media))
+			var n int
+			require.NoError(t, conn.QueryRow(ctx,
+				`SELECT (SELECT count(*) FROM media_derivative) + (SELECT count(*) FROM ml_task)`).Scan(&n))
+			assert.Zero(t, n, "nothing for the existing rows")
+
+			insert := func(kind, key string, w, h int, size int64) error {
+				_, err := conn.Exec(ctx, `INSERT INTO media_derivative (media_id, kind, storage_key, width_px, height_px, size_bytes)
+					VALUES ($1, $2, $3, $4, $5, $6)`, media, kind, key, w, h, size)
+				return err
+			}
+			require.NoError(t, insert("tile", "derived/t.webp", 640, 480, 30000))
+			require.NoError(t, insert("preview", "derived/p.jpg", 2048, 1536, 300000))
+			assert.Equal(t, "23505", pgErr(insert("tile", "derived/t2.webp", 1, 1, 1)).Code, "one tile per item")
+			assert.Equal(t, "23505", pgErr(insert("preview", "derived/t.webp", 1, 1, 1)).Code, "keys are unique")
+			assert.Equal(t, "23514", pgErr(insert("thumbnail", "derived/x", 1, 1, 1)).Code, "only the known kinds")
+			assert.Equal(t, "23514", pgErr(insert("tile", "derived/x", 0, 1, 1)).Code)
+			assert.Equal(t, "23514", pgErr(insert("tile", "derived/x", 1, 0, 1)).Code)
+			assert.Equal(t, "23514", pgErr(insert("tile", "derived/x", 1, 1, -1)).Code)
+
+			_, err := conn.Exec(ctx, `INSERT INTO ml_task (media_id, kind) VALUES ($1, 'derive')`, media)
+			require.NoError(t, err)
+			var state string
+			var attempts int
+			var model string
+			require.NoError(t, conn.QueryRow(ctx, `SELECT state, attempts, model FROM ml_task`).Scan(&state, &attempts, &model))
+			assert.Equal(t, []any{"ready", 0, ""}, []any{state, attempts, model})
+			_, err = conn.Exec(ctx, `INSERT INTO ml_task (media_id, kind) VALUES ($1, 'derive')`, media)
+			assert.Equal(t, "23505", pgErr(err).Code, "one task per item, kind and model")
+			_, err = conn.Exec(ctx, `INSERT INTO ml_task (media_id, kind, model) VALUES ($1, 'embed', 'm')`, media)
+			assert.Equal(t, "23514", pgErr(err).Code, "only derive tasks so far")
+			// A lease and its end go together, and only with the leased state.
+			for _, bad := range []string{
+				`UPDATE ml_task SET state = 'leased'`,
+				`UPDATE ml_task SET state = 'leased', lease_id = gen_random_uuid()`,
+				`UPDATE ml_task SET lease_id = gen_random_uuid(), locked_until = now()`,
+				`UPDATE ml_task SET state = 'running'`,
+				`UPDATE ml_task SET attempts = -1`,
+			} {
+				_, err := conn.Exec(ctx, bad)
+				assert.Equal(t, "23514", pgErr(err).Code, bad)
+			}
+			_, err = conn.Exec(ctx, `UPDATE ml_task SET state = 'leased', lease_id = gen_random_uuid(), locked_until = now()`)
+			require.NoError(t, err)
+
+			// Both go with the item.
+			_, err = conn.Exec(ctx, `DELETE FROM media WHERE id = $1`, media)
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRow(ctx,
+				`SELECT (SELECT count(*) FROM media_derivative) + (SELECT count(*) FROM ml_task)`).Scan(&n))
+			assert.Zero(t, n)
+		})
+	}
+	assertTables()
+
+	migrateTo(t, m, 17)
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		assert.False(t, tableExists(ctx, t, conn, "media_derivative"))
+		assert.False(t, tableExists(ctx, t, conn, "ml_task"))
+	})
+	// The media row was deleted above; seed another for the second run.
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		_, err := conn.Exec(ctx, `INSERT INTO media (owner_id, filename, media_type, storage_key, file_hash)
+			VALUES ($1, 'again.jpg', 'photo', 'media/again.jpg', 'again')`, legacyOwnerID)
+		require.NoError(t, err)
+	})
+	migrateTo(t, m, 18)
+	assertTables()
+}

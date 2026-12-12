@@ -39,6 +39,9 @@ type VideoProbeResult struct {
 // extension as a manifest and fetch the URLs and local files it names, on the server.
 const videoDemuxers = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 
+// VideoDemuxers is videoDemuxers, for the ffmpeg calls of other packages (internal/derive).
+const VideoDemuxers = videoDemuxers
+
 // NeedsTranscode reports whether the video requires transcoding to H.264 for
 // browser playback. Browsers only support H.264 (avc1), H.265/HEVC, VP8/VP9,
 // and AV1; legacy codecs like MPEG-4 Part 2 (mp4v) are not decoded.

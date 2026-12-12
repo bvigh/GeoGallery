@@ -29,6 +29,7 @@ type mediaDB interface {
 
 type mediaStorage interface {
 	PresignGet(ctx context.Context, key string) (string, error)
+	PresignGetTile(ctx context.Context, key string) (string, error)
 	Delete(ctx context.Context, key string) error
 }
 
@@ -84,13 +85,31 @@ type mediaItem struct {
 	InitialPitch *float64   `json:"initial_pitch"`
 	InitialFov   *float64   `json:"initial_fov"`
 	CameraModel  *string    `json:"camera_model"` // the shift dialog groups items by camera
+	DurationSec  *float64   `json:"duration_sec"` // a video's, once measured; grids show it
+}
+
+// mediaTile is a GET /api/media?include=tile row's tile: its URL (PresignGetTile: the same for 6
+// hours) and its size, which keeps the item's aspect ratio.
+type mediaTile struct {
+	URL    string `json:"url"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
+// mediaItemWithTile is a row of a list asked for with include=tile: tile is null until the derive
+// loop has made it, or when it could not.
+type mediaItemWithTile struct {
+	mediaItem
+	Tile *mediaTile `json:"tile"`
 }
 
 // Page sizes for GET /api/media. The map and the galleries ask for the maximum, to load a large
-// library in few requests.
+// library in few requests. A page with tiles signs a URL per row, and grids load as they scroll, so
+// it holds at most maxTileListLimit.
 const (
 	defaultListLimit = 500
 	maxListLimit     = 5000
+	maxTileListLimit = 500
 )
 
 // mediaListColumns are the columns of a GET /api/media item, from media m and its owner u. $1 is
@@ -101,16 +120,17 @@ const mediaListColumns = `m.id, m.filename, m.media_type,
 	       m.taken_at, m.storage_key,
 	       CASE WHEN m.owner_id = $1 THEN m.trip_id END AS trip_id,
 	       m.owner_id, COALESCE(u.display_name, u.email) AS owner_name,
-	       m.initial_yaw, m.initial_pitch, m.initial_fov, m.camera_model`
+	       m.initial_yaw, m.initial_pitch, m.initial_fov, m.camera_model, m.duration_sec`
 
 // mediaListQuery returns the query for the first n items matching conds (buildMediaFilter's, ANDed)
-// in the list's order, taken_at DESC NULLS LAST, id, that come after the cursor when there is one.
-// The id makes the order total, so items that share a second never move between pages.
+// in the list's order, taken_at DESC NULLS LAST, id (oldest first with asc: taken_at ASC NULLS
+// LAST, id), that come after the cursor when there is one. The id makes the order total, so items
+// that share a second never move between pages. Undated items come last either way, by id.
 //
 // Dated and undated items are read in two parts and merged. Each part has an order an index gives:
-// Postgres walks media_taken_at_idx back from the cursor and stops after n rows, where one ORDER BY
-// over both would sort every item after the cursor, on every page.
-func mediaListQuery(conds []string, args []any, after *mediaCursor, n int) (string, []any) {
+// Postgres walks media_taken_at_idx from the cursor (back, or forward with asc) and stops after n
+// rows, where one ORDER BY over both would sort every item after the cursor, on every page.
+func mediaListQuery(conds []string, args []any, after *mediaCursor, n int, asc bool) (string, []any) {
 	arg := func(v any) string {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
@@ -124,20 +144,25 @@ func mediaListQuery(conds []string, args []any, after *mediaCursor, n int) (stri
 		ORDER BY %s LIMIT %s)`, mediaListColumns, where, cond, order, limit)
 	}
 
+	dir, before, beforeOrAt := "DESC", "<", "<="
+	if asc {
+		dir, before, beforeOrAt = "ASC", ">", ">="
+	}
 	var parts []string
 	switch {
 	case after == nil:
 		parts = []string{
-			part("m.taken_at IS NOT NULL", "m.taken_at DESC, m.id"),
+			part("m.taken_at IS NOT NULL", "m.taken_at "+dir+", m.id"),
 			part("m.taken_at IS NULL", "m.id"),
 		}
 	case after.takenAt != nil:
 		t := arg(*after.takenAt)
 		id := arg(after.id)
 		// taken_at < t OR (taken_at = t AND id > the cursor's), with the bound taken_at <= t spelt
-		// out: that is where Postgres starts walking the index.
+		// out: that is where Postgres starts walking the index (> and >= with asc).
 		parts = []string{
-			part(fmt.Sprintf("m.taken_at <= %[1]s AND (m.taken_at < %[1]s OR m.id > %[2]s)", t, id), "m.taken_at DESC, m.id"),
+			part(fmt.Sprintf("m.taken_at %[3]s %[1]s AND (m.taken_at %[4]s %[1]s OR m.id > %[2]s)", t, id, beforeOrAt, before),
+				"m.taken_at "+dir+", m.id"),
 			part("m.taken_at IS NULL", "m.id"),
 		}
 	default:
@@ -145,24 +170,57 @@ func mediaListQuery(conds []string, args []any, after *mediaCursor, n int) (stri
 	}
 	return fmt.Sprintf(`
 		SELECT * FROM (%s) page
-		ORDER BY page.taken_at DESC NULLS LAST, page.id
-		LIMIT %s`, strings.Join(parts, "\n\t\tUNION ALL "), limit), args
+		ORDER BY page.taken_at %s NULLS LAST, page.id
+		LIMIT %s`, strings.Join(parts, "\n\t\tUNION ALL "), dir, limit), args
+}
+
+// withTileSQL joins a list query's rows (mediaListQuery) to their tiles, in the list's order.
+func withTileSQL(listSQL string, asc bool) string {
+	dir := "DESC"
+	if asc {
+		dir = "ASC"
+	}
+	return `SELECT l.*, d.storage_key, d.width_px, d.height_px FROM (` + listSQL + `) l
+		LEFT JOIN media_derivative d ON d.media_id = l.id AND d.kind = 'tile'
+		ORDER BY l.taken_at ` + dir + ` NULLS LAST, l.id`
 }
 
 // List pages with a cursor: a page with more items after it names the next page's cursor in the
-// X-Next-Cursor header, and the client passes it back as cursor with the same filters.
+// X-Next-Cursor header, and the client passes it back as cursor with the same filters and order.
+// include=tile adds each row's tile (mediaItemWithTile), for grids; order=asc lists the oldest
+// first, as galleries show a trip or an album.
 func (h *MediaHandler) List(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if err := validateMediaFilters(q); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	includeTile := q.Has("include")
+	for _, v := range q["include"] {
+		if v != "tile" {
+			http.Error(w, "invalid include: want tile", http.StatusBadRequest)
+			return
+		}
+	}
 
-	limit := defaultListLimit
+	var asc bool
+	switch q.Get("order") {
+	case "", "desc":
+	case "asc":
+		asc = true
+	default:
+		http.Error(w, "invalid order: want asc or desc", http.StatusBadRequest)
+		return
+	}
+
+	limit, maxLimit := defaultListLimit, maxListLimit
+	if includeTile {
+		maxLimit = maxTileListLimit
+	}
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > maxListLimit {
-			http.Error(w, fmt.Sprintf("invalid limit: want 1-%d", maxListLimit), http.StatusBadRequest)
+		if err != nil || n < 1 || n > maxLimit {
+			http.Error(w, fmt.Sprintf("invalid limit: want 1-%d", maxLimit), http.StatusBadRequest)
 			return
 		}
 		limit = n
@@ -185,7 +243,10 @@ func (h *MediaHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	conds, args := buildMediaFilter(q, auth.MustUser(r.Context()).ID)
 	// One row more than the page says whether another page follows.
-	sql, args := mediaListQuery(conds, args, after, limit+1)
+	sql, args := mediaListQuery(conds, args, after, limit+1, asc)
+	if includeTile {
+		sql = withTileSQL(sql, asc)
+	}
 
 	rows, err := h.db.Query(r.Context(), sql, args...)
 	if err != nil {
@@ -195,7 +256,7 @@ func (h *MediaHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	items := []mediaItem{}
+	items := []mediaItemWithTile{}
 	read, more := 0, false
 	for rows.Next() {
 		if read == limit {
@@ -203,17 +264,32 @@ func (h *MediaHandler) List(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		read++
-		var m mediaItem
+		var m mediaItemWithTile
 		var lat, lng *float64
-		if err := rows.Scan(&m.ID, &m.Filename, &m.MediaType, &lat, &lng,
+		dest := []any{&m.ID, &m.Filename, &m.MediaType, &lat, &lng,
 			&m.Confidence, &m.GpsSource, &m.TakenAt, &m.StorageKey, &m.TripID,
 			&m.OwnerID, &m.OwnerName,
-			&m.InitialYaw, &m.InitialPitch, &m.InitialFov, &m.CameraModel); err != nil {
+			&m.InitialYaw, &m.InitialPitch, &m.InitialFov, &m.CameraModel, &m.DurationSec}
+		var tileKey *string
+		var tileW, tileH *int
+		if includeTile {
+			dest = append(dest, &tileKey, &tileW, &tileH)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			slog.Error("media: list row scan failed", "err", err)
 			continue
 		}
 		m.Lat = lat
 		m.Lng = lng
+		if tileKey != nil && tileW != nil && tileH != nil {
+			url, err := h.storage.PresignGetTile(r.Context(), *tileKey)
+			if err != nil {
+				// The row stays, with the placeholder a tile not made yet has.
+				slog.Error("media: presign tile failed", "id", m.ID, "key", *tileKey, "err", err)
+			} else {
+				m.Tile = &mediaTile{URL: url, Width: *tileW, Height: *tileH}
+			}
+		}
 		items = append(items, m)
 	}
 	// pgx reports a query's error only once the rows are closed, and the loop may stop early.
@@ -232,7 +308,15 @@ func (h *MediaHandler) List(w http.ResponseWriter, r *http.Request) {
 		last := items[len(items)-1]
 		w.Header().Set(nextCursorHeader, mediaCursor{takenAt: last.TakenAt, id: last.ID}.String())
 	}
-	if err := json.NewEncoder(w).Encode(items); err != nil {
+	var body any = items
+	if !includeTile {
+		plain := make([]mediaItem, len(items))
+		for i, m := range items {
+			plain[i] = m.mediaItem
+		}
+		body = plain
+	}
+	if err := json.NewEncoder(w).Encode(body); err != nil {
 		slog.Warn("media: encode list failed", "err", err)
 	}
 }
@@ -481,8 +565,38 @@ type viewSettingsRequest struct {
 	InitialFov   *float64 `json:"initial_fov"`
 }
 
+// updateViewSettingsSQL stores an own item's 360° default view and, when it changed on a 360° item,
+// queues the item's derivatives again in the same statement (requeueDeriveSQL's upsert): its tile
+// is a view at that default. The item's row is locked before the task's, as the derive loop's
+// commit locks them. It returns whether the item was found, and whether its tile is made again.
+const updateViewSettingsSQL = `
+	WITH old AS (
+		SELECT id, media_type, initial_yaw, initial_pitch, initial_fov FROM media
+		WHERE id = $4 AND owner_id = $5
+		FOR NO KEY UPDATE
+	), updated AS (
+		UPDATE media m SET initial_yaw = $1, initial_pitch = $2, initial_fov = $3
+		FROM old WHERE m.id = old.id
+		RETURNING m.id
+	), requeued AS (
+		INSERT INTO ml_task (media_id, kind)
+		SELECT id, 'derive' FROM old
+		WHERE media_type IN ('photo_360', 'video_360')
+		  AND (initial_yaw, initial_pitch, initial_fov) IS DISTINCT FROM ($1::float8, $2::float8, $3::float8)
+		ON CONFLICT (media_id, kind, model) DO UPDATE
+		SET state = 'ready', attempts = 0, run_at = now(),
+		    lease_id = NULL, run_id = NULL, locked_until = NULL, last_error = NULL
+		RETURNING media_id
+	)
+	SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM requeued)`
+
 func (h *MediaHandler) UpdateViewSettings(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	canonical, ok := auth.CanonicalUUID(id)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 
 	var req viewSettingsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -490,18 +604,20 @@ func (h *MediaHandler) UpdateViewSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	tag, err := h.db.Exec(r.Context(),
-		`UPDATE media SET initial_yaw=$1, initial_pitch=$2, initial_fov=$3 WHERE id=$4 AND owner_id=$5`,
-		req.InitialYaw, req.InitialPitch, req.InitialFov, id, auth.MustUser(r.Context()).ID,
-	)
-	if err != nil {
+	var found, requeued bool
+	if err := h.db.QueryRow(r.Context(), updateViewSettingsSQL,
+		req.InitialYaw, req.InitialPitch, req.InitialFov, canonical, auth.MustUser(r.Context()).ID,
+	).Scan(&found, &requeued); err != nil {
 		slog.Error("media: update view settings failed", "id", id, "err", err)
 		http.Error(w, "db error", http.StatusInternalServerError)
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if !found {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
+	}
+	if requeued {
+		wakeDeriveLoop()
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -604,13 +720,19 @@ func (h *MediaHandler) ReplaceKeyframes(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// GetURL returns a readable item's original and, once the derive loop made it, its preview: a
+// 2048-px JPEG without metadata, which any browser shows (a HEIC's original only Safari does). Both
+// URLs last 15 minutes: a preview is nearly the photo itself.
 func (h *MediaHandler) GetURL(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var storageKey string
+	var previewKey *string
 	err := h.db.QueryRow(r.Context(),
-		`SELECT m.storage_key FROM media m WHERE m.id=$1 AND `+readableMediaCond("m", 2), id, auth.MustUser(r.Context()).ID,
-	).Scan(&storageKey)
+		`SELECT m.storage_key, d.storage_key FROM media m
+		 LEFT JOIN media_derivative d ON d.media_id = m.id AND d.kind = 'preview'
+		 WHERE m.id=$1 AND `+readableMediaCond("m", 2), id, auth.MustUser(r.Context()).ID,
+	).Scan(&storageKey, &previewKey)
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -622,9 +744,19 @@ func (h *MediaHandler) GetURL(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "presign error", http.StatusInternalServerError)
 		return
 	}
+	var previewURL *string
+	if previewKey != nil {
+		p, err := h.storage.PresignGet(r.Context(), *previewKey)
+		if err != nil {
+			slog.Error("media: presign preview failed", "id", id, "key", *previewKey, "err", err)
+			http.Error(w, "presign error", http.StatusInternalServerError)
+			return
+		}
+		previewURL = &p
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"url": url})
+	json.NewEncoder(w).Encode(map[string]*string{"url": &url, "preview_url": previewURL})
 }
 
 type locationRequest struct {
@@ -724,11 +856,23 @@ func (h *MediaHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
+	// The row is locked first, as the derive loop locks it before it stores derivatives: a result
+	// it is storing now is committed before the keys below are read, and one it stores later finds
+	// no item.
 	var storageKey string
 	if err = tx.QueryRow(r.Context(),
-		`SELECT storage_key FROM media WHERE id = $1 AND owner_id = $2`, id, ownerID,
+		`SELECT storage_key FROM media WHERE id = $1 AND owner_id = $2 FOR UPDATE`, id, ownerID,
 	).Scan(&storageKey); err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	// Their rows go with the item's (ON DELETE CASCADE); their objects are deleted below.
+	var derivedKeys []string
+	if err = tx.QueryRow(r.Context(),
+		`SELECT coalesce(array_agg(storage_key ORDER BY kind), '{}') FROM media_derivative WHERE media_id = $1`, id,
+	).Scan(&derivedKeys); err != nil {
+		slog.Error("media: delete derivatives lookup failed", "id", id, "err", err)
+		http.Error(w, "db error", http.StatusInternalServerError)
 		return
 	}
 
@@ -746,8 +890,12 @@ func (h *MediaHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err = h.storage.Delete(r.Context(), storageKey); err != nil {
-		slog.Warn("media: S3 delete failed — DB row removed, object orphaned", "id", id, "key", storageKey, "err", err)
+	// The row is gone: the objects go too even if the client has, so nothing is left unreferenced.
+	ctx := context.WithoutCancel(r.Context())
+	for _, key := range append([]string{storageKey}, derivedKeys...) {
+		if err = h.storage.Delete(ctx, key); err != nil {
+			slog.Error("media: S3 delete failed — DB row removed, object orphaned", "id", id, "key", key, "err", err)
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)

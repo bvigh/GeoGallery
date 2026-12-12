@@ -289,6 +289,13 @@ func imageFormat(r io.ReadSeeker) (imagemeta.ImageFormat, bool) {
 	return 0, false
 }
 
+// IsImage reports whether r starts like an image ExtractExif reads (JPEG, TIFF, PNG, WebP or
+// HEIC/HEIF), and leaves r at its start. internal/derive makes copies of only these.
+func IsImage(r io.ReadSeeker) bool {
+	_, ok := imageFormat(r)
+	return ok
+}
+
 // heifBrands are the major brands of HEIC and HEIF files. MP4 and QuickTime files have an ftyp box
 // too, with other brands.
 var heifBrands = map[string]bool{

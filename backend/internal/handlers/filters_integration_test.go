@@ -152,9 +152,14 @@ func insertUndated(t *testing.T, pool *pgxpool.Pool, ownerID string, n int) []st
 
 // listOrder returns ids in the list's order as Postgres itself sorts them.
 func listOrder(t *testing.T, pool *pgxpool.Pool, ids []string) []string {
+	return listOrderBy(t, pool, ids, "DESC")
+}
+
+// listOrderBy is listOrder in either direction of taken_at, undated items last.
+func listOrderBy(t *testing.T, pool *pgxpool.Pool, ids []string, dir string) []string {
 	t.Helper()
 	rows, err := pool.Query(context.Background(), `
-		SELECT id::text FROM media WHERE id = ANY($1::uuid[]) ORDER BY taken_at DESC NULLS LAST, id`, ids)
+		SELECT id::text FROM media WHERE id = ANY($1::uuid[]) ORDER BY taken_at `+dir+` NULLS LAST, id`, ids)
 	require.NoError(t, err)
 	ordered, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	require.NoError(t, err)
@@ -228,6 +233,30 @@ func TestMediaList_CursorPagesHoldEveryItemOnce(t *testing.T) {
 		{"with filters", "limit=300&media_type=photo&owner=shared", wantShared, 3},
 	}
 	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pages := pageThrough(t, f.router, f.userB, tt.query)
+			assert.Equal(t, tt.want, slices.Concat(pages...), "every item once, in the list's order")
+			assert.Len(t, pages, tt.pages)
+		})
+	}
+
+	// Oldest first (order=asc), as galleries show a trip or an album: the same pages the other way,
+	// undated items still last. With tiles too, whose pages hold at most 500.
+	wantAsc := listOrderBy(t, f.pool, want, "ASC")
+	wantSharedAsc := listOrderBy(t, f.pool, wantShared, "ASC")
+	for _, tt := range []struct {
+		name, query string
+		want        []string
+		pages       int
+	}{
+		{"oldest first in one page", "order=asc&limit=5000", wantAsc, 1},
+		{"oldest first, pages ending inside tie groups", "order=asc&limit=500", wantAsc, 3},
+		{"oldest first, a page ending at the last dated item", fmt.Sprintf("order=asc&limit=%d", dated), wantAsc, 2},
+		{"oldest first, a page ending inside the undated items", fmt.Sprintf("order=asc&limit=%d", dated+2), wantAsc, 2},
+		{"oldest first with tiles", "order=asc&include=tile&limit=200", wantAsc, 8},
+		{"oldest first with filters", "order=asc&limit=300&media_type=photo&owner=shared", wantSharedAsc, 3},
+		{"newest first with tiles", "include=tile&limit=200", want, 8},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			pages := pageThrough(t, f.router, f.userB, tt.query)
 			assert.Equal(t, tt.want, slices.Concat(pages...), "every item once, in the list's order")

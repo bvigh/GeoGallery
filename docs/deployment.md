@@ -19,7 +19,7 @@ Browser ──https──▶ Caddy :443 ──▶ frontend (nginx) ──/api─
    └──── login redirect ────▶ Logto (auth.example.com)
 ```
 
-Browsers download media **directly from Object Storage** through presigned URLs. Media traffic therefore counts against the bucket's egress quota, not against the server's traffic. The server mostly writes to the bucket, which is free. Its reads are small: the first 1 MiB of a photo or ffprobe on a video, for the file re-read in the "Why here?" view and for `server retime`. Inside Hetzner's `eu-central` they are free. From a server with another provider they count toward the bucket's egress, as do one-off jobs that read every original once.
+Browsers download media **directly from Object Storage** through presigned URLs. Media traffic therefore counts against the bucket's egress quota, not against the server's traffic. The server mostly writes to the bucket, which is free. Its reads are small: the first 1 MiB of a photo or ffprobe on a video, for the file re-read in the "Why here?" view and for `server retime`, and, once per item, a photo's original and a video's first keyframe for its tile and preview (#98). Inside Hetzner's `eu-central` they are free. From a server with another provider they count toward the bucket's egress, as do one-off jobs that read every original once, such as `server backfill-derivatives` (about the size of the photos: the videos are read in ranges).
 
 ---
 
@@ -34,7 +34,7 @@ Any KVM virtual server with the following works:
 | Need | Why |
 |---|---|
 | x86-64 (amd64) | The database image (§8) is published for amd64 only, like the `postgis/postgis:16-3.7` it builds on. An ARM server, such as Hetzner's CAX line, needs an arm64 build of `deploy/db` on another PostGIS base image, such as `imresamu/postgis`, and arm64 builds of the backend and frontend images. |
-| 4 vCPU | ffmpeg transcodes videos during upload, and the backend and frontend images are built on the server (§12). |
+| 4 vCPU | ffmpeg transcodes videos during upload, the backend makes every item's tile and preview with libvips and ffmpeg (one item at a time, two threads, at a lower priority), and the backend and frontend images are built on the server (§12). |
 | 8 GB of RAM or more | With 16 GB, PostgreSQL keeps the whole database in memory: one real library's is 4.5 GB. The Checks page and the Admin page's storage count then read `gps_tracks` from memory. |
 | 100 GB of disk or more | The disk holds the database, 14 days of dumps, Docker images and upload spools. An upload is spooled to disk 2–3 times, so the disk must hold several copies of your largest video. The media stays in the bucket. |
 | A firewall outside the server | Docker writes its own iptables rules for published ports and bypasses `ufw`. |
@@ -608,6 +608,15 @@ docker image rm geogallery-db:16-3.7-pgvector-0.8.7
 ```
 
 `up -d db` recreates only the database, and the backend reconnects. Both images build the same pgvector on `postgis/postgis:16-3.7`, so the database needs none of §13's switching steps. `postgis_full_version()` must not say "need upgrade"; if it does, run `SELECT postgis_extensions_upgrade()` in `geogallery`. Then finish the update as above, with `docker compose up -d --build` and `docker image prune -f`.
+
+**Once, after the update that brings tiles and previews (#98).** Items stored before it have none, and the grids show placeholders for them. Queue them all; the backend makes them one at a time, newest first. On a laptop's core an item took 0.8–1.4 s at about one and a half cores, so 10,000 items take a few hours, more on slower shared vCPUs. That stays under the 2.4 cores a KVM 4 sustains without spending CPU credits (§1), and the backend's other work comes first:
+
+```bash
+docker compose exec backend ./server backfill-derivatives
+docker compose logs -f backend | grep derive:   # "derive: item done" per item; Ctrl-C stops only the log
+```
+
+Run it again whenever its log shows `derive: item failed` for items you expect to work (it queues the failed ones again), and after the update, check that the backend's log does not say `derive: tiles and previews are not made`.
 
 Bulk ingest on the server:
 

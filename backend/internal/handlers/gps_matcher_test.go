@@ -64,6 +64,13 @@ func (r *mockRows) Scan(dest ...any) error {
 				v := row[i].(time.Time)
 				*p = &v
 			}
+		case **int:
+			if row[i] == nil {
+				*p = nil
+			} else {
+				v := row[i].(int)
+				*p = &v
+			}
 		}
 	}
 	return nil

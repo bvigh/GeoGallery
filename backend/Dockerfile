@@ -9,8 +9,10 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -o server ./cmd/server
 
-FROM alpine:3.20
-RUN apk add --no-cache ca-certificates tzdata ffmpeg
+FROM alpine:3.25
+# ffmpeg probes and transcodes videos; vips-tools and vips-heif make the tiles and previews (#98),
+# HEIC included. The backend runs them as commands, so it stays CGO_ENABLED=0.
+RUN apk add --no-cache ca-certificates tzdata ffmpeg vips-tools vips-heif
 WORKDIR /app
 
 COPY --from=builder /app/server .
