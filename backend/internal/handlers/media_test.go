@@ -49,7 +49,8 @@ func (m *mockDB) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag,
 }
 
 type mockStorage struct {
-	presignFn func(ctx context.Context, key string) (string, error)
+	presignFn     func(ctx context.Context, key string) (string, error)
+	presignTileFn func(ctx context.Context, key string) (string, error)
 }
 
 func (m *mockStorage) Upload(_ context.Context, _ string, _ io.Reader, _ int64, _ string) error {
@@ -57,6 +58,12 @@ func (m *mockStorage) Upload(_ context.Context, _ string, _ io.Reader, _ int64, 
 }
 func (m *mockStorage) PresignGet(ctx context.Context, key string) (string, error) {
 	return m.presignFn(ctx, key)
+}
+func (m *mockStorage) PresignGetTile(ctx context.Context, key string) (string, error) {
+	if m.presignTileFn == nil {
+		panic("presignTileFn not set")
+	}
+	return m.presignTileFn(ctx, key)
 }
 func (m *mockStorage) Delete(_ context.Context, _ string) error {
 	panic("not expected in these tests")
@@ -81,10 +88,12 @@ func TestGetURL_ReturnsPresignedURL(t *testing.T) {
 
 	db := &mockDB{
 		queryRowFn: func(_ context.Context, sql string, args ...any) pgx.Row {
-			assert.Contains(t, sql, "FROM media m WHERE m.id=$1 AND "+readableMediaCond("m", 2))
+			assert.Contains(t, sql, "WHERE m.id=$1 AND "+readableMediaCond("m", 2))
+			assert.Contains(t, sql, "LEFT JOIN media_derivative d ON d.media_id = m.id AND d.kind = 'preview'")
 			assert.Equal(t, []any{mediaID, testOwnerID}, args)
 			return &mockRow{scanFn: func(dest ...any) error {
 				*dest[0].(*string) = storageKey
+				*dest[1].(**string) = nil
 				return nil
 			}}
 		},
@@ -105,9 +114,54 @@ func TestGetURL_ReturnsPresignedURL(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
 
-	var body map[string]string
-	require.NoError(t, json.NewDecoder(w.Body).Decode(&body))
-	assert.Equal(t, presignedURL, body["url"])
+	assert.JSONEq(t, `{"url":"`+presignedURL+`","preview_url":null}`, w.Body.String(), "no preview made yet")
+}
+
+// Once the derive loop made it, the preview's URL comes along, signed for 15 minutes like the original's.
+func TestGetURL_ReturnsPreviewURL(t *testing.T) {
+	db := &mockDB{
+		queryRowFn: func(_ context.Context, _ string, _ ...any) pgx.Row {
+			return &mockRow{scanFn: func(dest ...any) error {
+				*dest[0].(*string) = "media/u/photo.heic"
+				preview := "derived/u/preview.jpg"
+				*dest[1].(**string) = &preview
+				return nil
+			}}
+		},
+	}
+	var presigned []string
+	store := &mockStorage{presignFn: func(_ context.Context, key string) (string, error) {
+		presigned = append(presigned, key)
+		return "https://s3/" + key, nil
+	}}
+	h := &MediaHandler{db: db, storage: store}
+	w := httptest.NewRecorder()
+	h.GetURL(w, newChiRequest("GET", "/api/media/m/url", "id", "m"))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"url":"https://s3/media/u/photo.heic","preview_url":"https://s3/derived/u/preview.jpg"}`, w.Body.String())
+	assert.Equal(t, []string{"media/u/photo.heic", "derived/u/preview.jpg"}, presigned)
+}
+
+func TestGetURL_PreviewPresignError_Returns500(t *testing.T) {
+	db := &mockDB{queryRowFn: func(_ context.Context, _ string, _ ...any) pgx.Row {
+		return &mockRow{scanFn: func(dest ...any) error {
+			*dest[0].(*string) = "media/u/photo.heic"
+			preview := "derived/u/preview.jpg"
+			*dest[1].(**string) = &preview
+			return nil
+		}}
+	}}
+	store := &mockStorage{presignFn: func(_ context.Context, key string) (string, error) {
+		if strings.HasPrefix(key, "derived/") {
+			return "", errors.New("s3 unavailable")
+		}
+		return "https://s3/" + key, nil
+	}}
+	h := &MediaHandler{db: db, storage: store}
+	w := httptest.NewRecorder()
+	h.GetURL(w, newChiRequest("GET", "/api/media/m/url", "id", "m"))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
 // --- Cycle 2: media not found ---
@@ -137,6 +191,7 @@ func TestGetURL_PresignError_Returns500(t *testing.T) {
 		queryRowFn: func(_ context.Context, _ string, args ...any) pgx.Row {
 			return &mockRow{scanFn: func(dest ...any) error {
 				*dest[0].(*string) = "media/123/photo.jpg"
+				*dest[1].(**string) = nil
 				return nil
 			}}
 		},
@@ -200,9 +255,9 @@ func TestList_OwnerFieldsAndTripIDOnlyForOwnRows(t *testing.T) {
 		// trip_id, owner_id, owner_name, initial_yaw, initial_pitch, initial_fov, camera_model
 		return &mockRows{rows: [][]any{
 			{"own", "a.jpg", "photo", 47.5, 19.0, 1.0, "exif", takenAt, "media/k1.jpg",
-				"trip-1", testOwnerID, "Me", nil, nil, nil, "DC-TZ200"},
+				"trip-1", testOwnerID, "Me", nil, nil, nil, "DC-TZ200", 12.5},
 			{"shared", "b.jpg", "photo", nil, nil, nil, nil, nil, "media/k2.jpg",
-				nil, "22222222-2222-4222-8222-222222222222", nil, nil, nil, nil, nil},
+				nil, "22222222-2222-4222-8222-222222222222", nil, nil, nil, nil, nil, nil},
 		}}, nil
 	}}
 
@@ -215,17 +270,18 @@ func TestList_OwnerFieldsAndTripIDOnlyForOwnRows(t *testing.T) {
 	assert.Contains(t, sql, "CASE WHEN m.owner_id = $1 THEN m.trip_id END AS trip_id",
 		"trips are personal: another owner's trip_id is never returned")
 	assert.Contains(t, sql, "m.owner_id, COALESCE(u.display_name, u.email) AS owner_name")
-	assert.Contains(t, sql, "m.initial_fov, m.camera_model FROM media m JOIN users u ON u.id = m.owner_id WHERE")
+	assert.Contains(t, sql, "m.initial_fov, m.camera_model, m.duration_sec FROM media m JOIN users u ON u.id = m.owner_id WHERE")
 	assert.JSONEq(t, `[
 		{"id":"own","filename":"a.jpg","media_type":"photo","lat":47.5,"lng":19,"gps_confidence":1,
 		 "gps_source":"exif","taken_at":"2024-05-02T12:00:00Z","storage_key":"media/k1.jpg",
 		 "trip_id":"trip-1","owner_id":"`+testOwnerID+`","owner_name":"Me",
-		 "initial_yaw":null,"initial_pitch":null,"initial_fov":null,"camera_model":"DC-TZ200"},
+		 "initial_yaw":null,"initial_pitch":null,"initial_fov":null,"camera_model":"DC-TZ200","duration_sec":12.5},
 		{"id":"shared","filename":"b.jpg","media_type":"photo","lat":null,"lng":null,"gps_confidence":null,
 		 "gps_source":null,"taken_at":null,"storage_key":"media/k2.jpg",
 		 "trip_id":null,"owner_id":"22222222-2222-4222-8222-222222222222","owner_name":null,
-		 "initial_yaw":null,"initial_pitch":null,"initial_fov":null,"camera_model":null}
+		 "initial_yaw":null,"initial_pitch":null,"initial_fov":null,"camera_model":null,"duration_sec":null}
 	]`, w.Body.String())
+	assert.NotContains(t, w.Body.String(), `"tile"`, "no tile unless asked for")
 }
 
 func TestList_FromDate_FilteredInSQL(t *testing.T) {
@@ -485,7 +541,7 @@ func listRow(id string, takenAt *time.Time) []any {
 		at = *takenAt
 	}
 	return []any{id, id + ".jpg", "photo", nil, nil, nil, nil, at, "media/" + id,
-		nil, testOwnerID, nil, nil, nil, nil, nil}
+		nil, testOwnerID, nil, nil, nil, nil, nil, nil}
 }
 
 // Item IDs for mockRows: the cursor carries an ID, so it must be one.
@@ -701,7 +757,7 @@ func TestList_EncodeError_IsLogged(t *testing.T) {
 	db := &mockDB{queryFn: func(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
 		return &mockRows{rows: [][]any{
 			{"id-1", "a.jpg", "photo", nil, nil, nil, nil, takenAt, "media/k1.jpg",
-				nil, testOwnerID, nil, nil, nil, nil, nil},
+				nil, testOwnerID, nil, nil, nil, nil, nil, nil},
 		}}, nil
 	}}
 
@@ -795,5 +851,149 @@ func TestKnownHashes_DBErrors_Return500(t *testing.T) {
 			h.KnownHashes(w, knownHashesRequest(valid))
 			assert.Equal(t, http.StatusInternalServerError, w.Code)
 		})
+	}
+}
+
+// --- include=tile ---
+
+// tileRow is listRow with a tile's key and size; a nil key is no tile.
+func tileRow(id string, takenAt *time.Time, key *string, w, h int) []any {
+	if key == nil {
+		return append(listRow(id, takenAt), nil, nil, nil)
+	}
+	return append(listRow(id, takenAt), *key, w, h)
+}
+
+func TestList_IncludeTile(t *testing.T) {
+	at := time.Date(2024, 5, 2, 12, 0, 0, 0, time.UTC)
+	key := "derived/u/tile.webp"
+	var capturedSQL string
+	db := &mockDB{queryFn: func(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+		capturedSQL = sql
+		assert.Equal(t, []any{testOwnerID, 201}, args, "a grid's page of 200, one row more")
+		return &mockRows{rows: [][]any{
+			tileRow(itemA, &at, &key, 640, 480),
+			tileRow(itemB, &at, nil, 0, 0),
+		}}, nil
+	}}
+	var signed []string
+	store := &mockStorage{presignTileFn: func(_ context.Context, k string) (string, error) {
+		signed = append(signed, k)
+		return "https://s3/" + k + "?window", nil
+	}}
+	h := &MediaHandler{db: db, storage: store}
+	w := httptest.NewRecorder()
+	h.List(w, listRequest("include=tile&limit=200"))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	sql := strings.Join(strings.Fields(capturedSQL), " ")
+	assert.True(t, strings.HasPrefix(sql, "SELECT l.*, d.storage_key, d.width_px, d.height_px FROM ( SELECT * FROM ("), sql)
+	assert.True(t, strings.HasSuffix(sql,
+		") l LEFT JOIN media_derivative d ON d.media_id = l.id AND d.kind = 'tile' ORDER BY l.taken_at DESC NULLS LAST, l.id"), sql)
+	assert.Equal(t, []string{key}, signed, "only a stored tile is signed")
+
+	var items []map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &items))
+	require.Len(t, items, 2)
+	assert.Equal(t, map[string]any{"url": "https://s3/" + key + "?window", "width": 640.0, "height": 480.0}, items[0]["tile"])
+	assert.Contains(t, items[1], "tile")
+	assert.Nil(t, items[1]["tile"], "a tile not made yet is null")
+	assert.Equal(t, itemA, items[0]["id"])
+	assert.Contains(t, items[0], "duration_sec")
+}
+
+// A tile that cannot be signed leaves its row in the list with the placeholder's null.
+func TestList_IncludeTile_PresignErrorLeavesTheRow(t *testing.T) {
+	at := time.Date(2024, 5, 2, 12, 0, 0, 0, time.UTC)
+	key := "derived/u/tile.webp"
+	db := &mockDB{queryFn: func(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+		return &mockRows{rows: [][]any{tileRow(itemA, &at, &key, 640, 480)}}, nil
+	}}
+	store := &mockStorage{presignTileFn: func(context.Context, string) (string, error) { return "", errors.New("no creds") }}
+	h := &MediaHandler{db: db, storage: store}
+	w := httptest.NewRecorder()
+	h.List(w, listRequest("include=tile"))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var items []map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &items))
+	require.Len(t, items, 1)
+	assert.Nil(t, items[0]["tile"])
+}
+
+func TestList_IncludeTile_Refusals(t *testing.T) {
+	for _, q := range []string{
+		"include=tile&limit=501", // pages with tiles are smaller
+		"include=preview",
+		"include=",
+		"include=tile&include=embedding",
+	} {
+		t.Run(q, func(t *testing.T) {
+			db := &mockDB{queryFn: func(context.Context, string, ...any) (pgx.Rows, error) {
+				t.Fatal("no query for a refused request")
+				return nil, nil
+			}}
+			h := &MediaHandler{db: db, storage: &mockStorage{}}
+			w := httptest.NewRecorder()
+			h.List(w, listRequest(q))
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+		})
+	}
+	t.Run("the default page and 500 rows are allowed", func(t *testing.T) {
+		for _, q := range []string{"include=tile", "include=tile&limit=500"} {
+			db := &mockDB{queryFn: func(_ context.Context, _ string, args ...any) (pgx.Rows, error) {
+				assert.Equal(t, 501, args[len(args)-1])
+				return emptyRows(), nil
+			}}
+			h := &MediaHandler{db: db, storage: &mockStorage{}}
+			w := httptest.NewRecorder()
+			h.List(w, listRequest(q))
+			assert.Equal(t, http.StatusOK, w.Code, q)
+			assert.JSONEq(t, `[]`, w.Body.String())
+		}
+	})
+}
+
+// order=asc lists the oldest first: both parts and the merge ascend, the cursor bound is >= and >,
+// and undated items stay last.
+func TestList_OrderAsc(t *testing.T) {
+	var sqls []string
+	db := &mockDB{queryFn: func(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+		sqls = append(sqls, strings.Join(strings.Fields(sql), " "))
+		return emptyRows(), nil
+	}}
+	h := &MediaHandler{db: db, storage: &mockStorage{}}
+	cursor := mediaCursor{takenAt: ptr(time.Date(2024, 5, 2, 12, 0, 0, 0, time.UTC)), id: itemA}.String()
+	for _, q := range []string{"order=asc", "order=asc&cursor=" + cursor, "order=asc&include=tile"} {
+		w := httptest.NewRecorder()
+		h.List(w, listRequest(q))
+		require.Equal(t, http.StatusOK, w.Code, q)
+	}
+	require.Len(t, sqls, 3)
+	assert.Contains(t, sqls[0], "AND m.taken_at IS NOT NULL ORDER BY m.taken_at ASC, m.id LIMIT $2)")
+	assert.Contains(t, sqls[0], "AND m.taken_at IS NULL ORDER BY m.id LIMIT $2)")
+	assert.Contains(t, sqls[0], ") page ORDER BY page.taken_at ASC NULLS LAST, page.id LIMIT $2")
+	assert.Contains(t, sqls[1], "m.taken_at >= $3 AND (m.taken_at > $3 OR m.id > $4)")
+	assert.True(t, strings.HasSuffix(sqls[2], "ORDER BY l.taken_at ASC NULLS LAST, l.id"), sqls[2])
+
+	for _, q := range []string{"order=desc", ""} {
+		sqls = nil
+		w := httptest.NewRecorder()
+		h.List(w, listRequest(q))
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, sqls[0], "ORDER BY page.taken_at DESC NULLS LAST", "newest first by default")
+	}
+}
+
+func TestList_InvalidOrder_Returns400(t *testing.T) {
+	for _, q := range []string{"order=ASC", "order=random", "order=asc,desc"} {
+		db := &mockDB{queryFn: func(context.Context, string, ...any) (pgx.Rows, error) {
+			t.Fatal("no query for a refused order")
+			return nil, nil
+		}}
+		h := &MediaHandler{db: db, storage: &mockStorage{}}
+		w := httptest.NewRecorder()
+		h.List(w, listRequest(q))
+		assert.Equal(t, http.StatusBadRequest, w.Code, q)
 	}
 }

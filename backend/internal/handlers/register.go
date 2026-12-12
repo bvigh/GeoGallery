@@ -263,15 +263,21 @@ func (r *MediaRegistrar) registerMedia(
 		lat, lng = probe.Lat, probe.Lng
 	}
 
-	// size_bytes is what was uploaded: for a transcoded video, the transcode's size.
+	// size_bytes is what was uploaded: for a transcoded video, the transcode's size. The row's derive
+	// task (its tile and preview) is enqueued in the same statement, so no stored item lacks one.
 	err = r.db.QueryRow(ctx, `
-		INSERT INTO media (owner_id, filename, media_type, location, gps_confidence, gps_source, taken_at, storage_key, file_hash,
-		                   camera_model, width_px, height_px, duration_sec, capture_evidence, size_bytes)
-		VALUES ($1, $2, $3,
-		        CASE WHEN $4::float8 IS NOT NULL THEN ST_SetSRID(ST_MakePoint($5, $4), 4326) END,
-		        $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-		ON CONFLICT (owner_id, file_hash) DO NOTHING
-		RETURNING id
+		WITH inserted AS (
+			INSERT INTO media (owner_id, filename, media_type, location, gps_confidence, gps_source, taken_at, storage_key, file_hash,
+			                   camera_model, width_px, height_px, duration_sec, capture_evidence, size_bytes)
+			VALUES ($1, $2, $3,
+			        CASE WHEN $4::float8 IS NOT NULL THEN ST_SetSRID(ST_MakePoint($5, $4), 4326) END,
+			        $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			ON CONFLICT (owner_id, file_hash) DO NOTHING
+			RETURNING id
+		), task AS (
+			INSERT INTO ml_task (media_id, kind) SELECT id, 'derive' FROM inserted
+		)
+		SELECT id FROM inserted
 	`,
 		ownerID, filename, mediaType,
 		lat, lng,
@@ -304,6 +310,7 @@ func (r *MediaRegistrar) registerMedia(
 		}
 		return registerResult{}, err
 	}
+	wakeDeriveLoop()
 	// A video's location tag makes no track point. The tag can be the phone's last known fix, and
 	// taken_at is when the recording ended, so the pair is too loose to place other media.
 	if exifData.Lat != nil && takenAt != nil {

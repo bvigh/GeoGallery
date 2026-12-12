@@ -23,7 +23,7 @@
     <main>
       <p><a href="/">← GeoGallery</a></p>
       <h1>Privacy Policy</h1>
-      <p class="muted">Last updated: 30 November 2026</p>
+      <p class="muted">Last updated: 12 December 2026</p>
 
       <p>
         GeoGallery is a private, invite-only photo and video gallery with a map and a location-guessing game. It is
@@ -113,6 +113,12 @@
           first change, and, for a time you set, the date, time and time zone or UTC offset you entered. Only you can
           see this record; album members see only the capture time itself;
         </li>
+        <li>
+          two smaller copies of each photo and video, made on the server without any of the file's metadata (no
+          position, time or camera): a small image for grids (a tile) and a larger one for viewing (a preview, 2048
+          pixels on its long side). A video's copies show its first frame, and a 360° item's tile shows its default
+          view. They are deleted with the item;
+        </li>
         <li>the file's last-modified time sent by your browser, used when the file has no capture date;</li>
         <li>a fingerprint of the file, used only to skip duplicate uploads;</li>
         <li>settings you make, such as a manually set location, 360° view direction or video keyframes;</li>
@@ -131,7 +137,8 @@
       </ul>
       <p>
         Photos and videos can contain information about other people, such as their faces. Please only upload media
-        you are entitled to share. GeoGallery does not perform face recognition or any other image analysis.
+        you are entitled to share. GeoGallery does not perform face recognition or any other image analysis: making
+        the smaller copies only resizes the picture.
       </p>
       <p class="muted">Legal basis: Art. 6(1)(b) GDPR.</p>
 
@@ -279,8 +286,8 @@
         <li>
           <strong>Media, metadata, locations, GPS tracks, albums, camera clock rules, settings:</strong> until you
           delete them or
-          your account is deleted. Deleting a photo or video in GeoGallery removes the file and its metadata, and
-          removes it from every album.
+          your account is deleted. Deleting a photo or video in GeoGallery removes the file, its smaller copies and its
+          metadata, and removes it from every album.
         </li>
         <li>
           <strong>Challenges, guesses and scores:</strong> until the challenge's owner deletes it; your own guesses

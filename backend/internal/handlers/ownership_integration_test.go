@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/bvigh/geogallery/internal/auth"
 	"github.com/bvigh/geogallery/internal/ingest"
+	"github.com/bvigh/geogallery/internal/storage"
 	"github.com/bvigh/geogallery/internal/testdb"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -32,6 +34,8 @@ type fakeObjectStore struct {
 	objects map[string][]byte // what ReadHead returns, by key
 	heads   []string          // the keys ReadHead was asked for
 	probe   ingest.VideoProbeResult
+	// cacheControl is each UploadCached object's Cache-Control.
+	cacheControl map[string]string
 }
 
 // probeURL stands in for ffprobe on a presigned URL from this store.
@@ -63,6 +67,54 @@ func (s *fakeObjectStore) Upload(_ context.Context, key string, body io.Reader, 
 
 func (s *fakeObjectStore) PresignGet(_ context.Context, key string) (string, error) {
 	return "https://s3.test/" + key + "?X-Amz-Signature=sig", nil
+}
+
+// PresignGetTile signs nothing, like PresignGet, and says so in the URL.
+func (s *fakeObjectStore) PresignGetTile(_ context.Context, key string) (string, error) {
+	return "https://s3.test/" + key + "?tile=1&X-Amz-Signature=sig", nil
+}
+
+// Download writes what a test or an upload put in objects, or reports the object missing.
+func (s *fakeObjectStore) Download(_ context.Context, key string, w io.Writer) (int64, error) {
+	s.mu.Lock()
+	body, ok := s.objects[key]
+	s.mu.Unlock()
+	if !ok {
+		return 0, fmt.Errorf("get %s: %w", key, storage.ErrNoObject)
+	}
+	n, err := w.Write(body)
+	return int64(n), err
+}
+
+// ObjectSize is the length of what a test or an upload put in objects, or reports the object missing.
+func (s *fakeObjectStore) ObjectSize(_ context.Context, key string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	body, ok := s.objects[key]
+	if !ok {
+		return 0, fmt.Errorf("head %s: %w", key, storage.ErrNoObject)
+	}
+	return int64(len(body)), nil
+}
+
+// UploadCached keeps the object, which Download then returns, and its Cache-Control.
+func (s *fakeObjectStore) UploadCached(_ context.Context, key string, body io.Reader, _ int64, _ string, cacheControl string) error {
+	b, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keys = append(s.keys, key)
+	if s.objects == nil {
+		s.objects = map[string][]byte{}
+	}
+	s.objects[key] = b
+	if s.cacheControl == nil {
+		s.cacheControl = map[string]string{}
+	}
+	s.cacheControl[key] = cacheControl
+	return nil
 }
 
 func (s *fakeObjectStore) PresignGetInternal(_ context.Context, key string) (string, error) {

@@ -40,9 +40,10 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
-      # Without ffmpeg and ffprobe the video tests skip instead of failing.
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # Without ffmpeg, ffprobe and vipsthumbnail the video and derivative tests skip instead of
+      # failing. libheif's HEVC plugin decodes HEIC; --no-install-recommends would leave it out.
+      - name: Install ffmpeg and libvips
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libvips-tools libheif-plugin-libde265
       - name: Unit and integration tests
         working-directory: backend
         env:
@@ -111,6 +112,9 @@ jobs:
       - name: Install Chromium
         working-directory: frontend
         run: npx playwright install --with-deps chromium
+      # The backend makes an upload's tile and preview with them.
+      - name: Install ffmpeg and libvips
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libvips-tools libheif-plugin-libde265
       # Compose, not job services: Keycloak needs a command, and e2e-reset-db.sh uses `docker compose exec db`.
       - name: Start PostGIS and Keycloak
         run: docker compose --profile dev up -d --wait db keycloak

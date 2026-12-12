@@ -21,6 +21,7 @@ import (
 	"github.com/bvigh/geogallery/internal/auth"
 	"github.com/bvigh/geogallery/internal/config"
 	"github.com/bvigh/geogallery/internal/db"
+	"github.com/bvigh/geogallery/internal/derive"
 	"github.com/bvigh/geogallery/internal/handlers"
 	"github.com/bvigh/geogallery/internal/httplog"
 	"github.com/bvigh/geogallery/internal/ingest"
@@ -196,8 +197,15 @@ func runSubcommand(name string, args []string, stdout io.Writer) int {
 				return handlers.RunBackfillSizes(ctx, deps)
 			})
 		}
+	case "backfill-derivatives":
+		run = func(ctx context.Context, env cmdEnv) error {
+			deps := handlers.NewBackfillDerivativesDeps(env.pool)
+			return runBackfillDerivatives(ctx, stdout, func(ctx context.Context) (handlers.BackfillDerivativesResult, error) {
+				return handlers.RunBackfillDerivatives(ctx, deps)
+			})
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (available: invite, rebind-issuer, users, scan, retime, backfill-sizes; no command starts the server)\n", name)
+		fmt.Fprintf(os.Stderr, "unknown command %q (available: invite, rebind-issuer, users, scan, retime, backfill-sizes, backfill-derivatives; no command starts the server)\n", name)
 		return 2
 	}
 
@@ -350,6 +358,26 @@ func runBackfillSizes(ctx context.Context, stdout io.Writer, backfill backfillSi
 		return err
 	case res.Failed > 0:
 		return fmt.Errorf("%d item(s) failed; see the errors above, then re-run backfill-sizes", res.Failed)
+	}
+	return nil
+}
+
+type backfillDerivativesFunc func(ctx context.Context) (handlers.BackfillDerivativesResult, error)
+
+// runBackfillDerivatives queues the derivatives (tile and preview) every item lacks, and prints the
+// counts on stdout, then that the server makes them. An error or an interrupt exits 1; a re-run
+// queues only what is still missing.
+func runBackfillDerivatives(ctx context.Context, stdout io.Writer, backfill backfillDerivativesFunc) error {
+	res, err := backfill(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return errors.New("interrupted; re-run backfill-derivatives to finish")
+		}
+		return err
+	}
+	fmt.Fprintf(stdout, "missing=%d enqueued=%d requeued=%d queued=%d\n", res.Missing, res.Enqueued, res.Requeued, res.Queued)
+	if res.Missing > 0 {
+		fmt.Fprintln(stdout, "the server makes them, one item at a time and newest first; its log says how far it got")
 	}
 	return nil
 }
@@ -516,6 +544,14 @@ func serve() {
 		checks:     handlers.NewChecksHandler(pool, matchWindow),
 		clockRules: handlers.NewCameraClockRuleHandler(pool),
 		settings:   handlers.NewSettingsHandler(pool, cameraZone(cfg)),
+	}
+
+	// Tiles and previews (#98) are made in the background, one item at a time. Without the tools
+	// nothing is made: the queue keeps the items, and the grids show placeholders.
+	if err := derive.CheckTools(); err != nil {
+		slog.Error("derive: tiles and previews are not made; install vips-tools, vips-heif and ffmpeg", "err", err)
+	} else {
+		go handlers.RunDeriveLoop(ctx, handlers.NewDeriveDeps(pool, s3Client))
 	}
 
 	addr := fmt.Sprintf(":%s", cfg.ServerPort)

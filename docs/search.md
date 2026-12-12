@@ -1,6 +1,6 @@
 # Search — design
 
-Status: draft, 2026-11-22. Nothing is built. It widens #35 (search by name, date, label and place) to search by what photos and videos show, and puts thumbnails and grids in front of it, because results need both. "Decisions" holds what was decided on 2026-11-22, and no question is left open; "To measure before building" lists the three things to test first. Sizes, times and costs are estimated for one real library (about 155 GB of video in 610 clips, plus the photos). Figures marked as measured were taken on 2 vCPUs, and prices are list prices of November 2026.
+Status: draft, 2026-11-22. Step 0's tiles and previews and how they are served (#98) are built, and "Implementation notes" at the end lists where the code differs from this plan. Its grids and Steps 1 to 3 are not built. It widens #35 (search by name, date, label and place) to search by what photos and videos show, and puts thumbnails and grids in front of it, because results need both. "Decisions" holds what was decided on 2026-11-22, and no question is left open; "To measure before building" lists the three things to test first. Sizes, times and costs are estimated for one real library (about 155 GB of video in 610 clips, plus the photos). Figures marked as measured were taken on 2 vCPUs, and prices are list prices of November 2026.
 
 ## Goal and terms
 
@@ -319,3 +319,21 @@ The options considered:
 - #35 becomes Step 1: text search, on the map and in the grid.
 - #99: "Visual search for photos and videos" (Step 2): the opt-in, the queue, the Lambda worker, the embedder and ranking.
 - #52 becomes a GPU worker task (Step 3); a comment there says how. #34 and #37 write `media_text` rows. #53 can group near-duplicates by the distance between vectors.
+
+## Implementation notes
+
+Where the code of Step 0 differs from or adds to the plan above. `CLAUDE.md` documents the current behaviour.
+
+**Derivatives and the queue**
+- The claim takes the newest ready task (`run_at` descending), not the oldest, so a new upload's tile is made within seconds even during a backfill. `server backfill-derivatives` gives each task its item's capture time, or its upload time where that is earlier (the epoch for an undated item), as `run_at`: always in the past, so every upload still waiting comes first and the library is made newest photo first.
+- A lease lasts 15 minutes, not 10, since one item may take up to 10. Leases that ran out are swept before every claim. No Admin page lists failed tasks yet: `server backfill-derivatives` queues them again.
+- `ml_task.kind` accepts only `derive` until Step 2 adds its kinds, and a check ties a lease to the `leased` state.
+- An original is refused before it is decoded when it has more than 300 megapixels, or more than 100 for what libvips decodes whole (a progressive JPEG, an interlaced PNG, a HEIF) and for a video frame: a file of a few KB can claim enough pixels to take gigabytes. Such a task is parked at once, as is one whose file has no picture (audio only) or whose original is gone from the bucket.
+- A video's tile and preview come from its first keyframe, or from its first frame decoded whole when a cut left no keyframe to show. Its rotation is applied and non-square pixels are made square. A 360° frame is scaled to 2048 px across before its view is made.
+- A photo's original is downloaded whole, since libvips needs a file it can seek in. A video is read in ranges through a presigned URL, after a HEAD that finds it.
+- Measured on 80 random items of one real library, on a laptop's Core i7-1165G7, one at a time as the loop runs: 0.8–1.4 s an item at 1.3–1.6 cores on average (never above 1.7), the largest command at 182 MB. A photo's tile and preview come to about 480 kB, about 2% of the library's originals in all (4.4 GB for its 9,461 items), not the 1.5% estimated above.
+- The backend image grew from 231 MB to 309 MB: libvips with its HEIF plugin is about 58 MB, not 31, and the newer Alpine's ffmpeg about 20 MB more.
+
+**Serving**
+- Caching ("To measure before building", point 3): MinIO AIStor and SeaweedFS 4.52 keep a stored `Cache-Control` and honour `response-cache-control`, also on a URL signed 5 h 59 min before it is used (`internal/storage/s3_compat_test.go`, opt-in). Any other S3 service the media moves to must pass that test first.
+- `GET /api/media` also gains `order=asc`, so a trip's or album's grid lists in its gallery's order, and each row's `duration_sec`. `GET /api/media/{id}/url` returns the preview's URL beside the original's (`preview_url`, `null` until it is made).

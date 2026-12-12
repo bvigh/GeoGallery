@@ -17,6 +17,7 @@ import (
 type Photo struct {
 	Make               string // IFD0 0x010F
 	Model              string // IFD0 0x0110
+	Orientation        uint16 // IFD0 0x0112; zero leaves the tag out
 	DateTimeOriginal   string // Exif IFD 0x9003, "2006:01:02 15:04:05"
 	DateTime           string // IFD0 0x0132 (ModifyDate), the fallback when DateTimeOriginal is missing
 	OffsetTimeOriginal string // Exif IFD 0x9011, e.g. "+01:00"
@@ -61,6 +62,7 @@ type GPS struct {
 const (
 	typeByte      = 1
 	typeASCII     = 2
+	typeShort     = 3
 	typeLong      = 4
 	typeRational  = 5
 	typeUndefined = 7
@@ -88,6 +90,20 @@ func JPEG(p Photo) []byte {
 		b.Write(XMPSegment(p.XMP))
 	}
 	b.Write([]byte{0xFF, 0xD9})
+	return b.Bytes()
+}
+
+// WithExif returns a real JPEG (from image/jpeg, say) with p's tags in an APP1 segment right after
+// its start of image, and the XMP segment after it when p has a packet: a file an image decoder
+// can show, unlike JPEG's.
+func WithExif(jpegFile []byte, p Photo) []byte {
+	if len(jpegFile) < 2 || jpegFile[0] != 0xFF || jpegFile[1] != 0xD8 {
+		panic("exiftest.WithExif: not a JPEG")
+	}
+	segments := JPEG(p) // SOI, the segments, EOI
+	var b bytes.Buffer
+	b.Write(segments[:len(segments)-2])
+	b.Write(jpegFile[2:])
 	return b.Bytes()
 }
 
@@ -293,6 +309,9 @@ func TIFF(p Photo) []byte {
 	}
 	if p.Model != "" {
 		ifd0 = append(ifd0, ascii(0x0110, p.Model))
+	}
+	if p.Orientation != 0 {
+		ifd0 = append(ifd0, entry{0x0112, typeShort, 1, le.AppendUint16(nil, p.Orientation)})
 	}
 	if p.DateTime != "" {
 		ifd0 = append(ifd0, ascii(0x0132, p.DateTime))

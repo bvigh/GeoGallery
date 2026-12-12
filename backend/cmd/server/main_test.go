@@ -332,6 +332,8 @@ func TestRunSubcommand_UsageErrors(t *testing.T) {
 		{"retime unknown flag", "retime", []string{"--user", "u", "--dir", "/x"}},
 		{"backfill-sizes stray argument", "backfill-sizes", []string{"extra"}},
 		{"backfill-sizes takes no user", "backfill-sizes", []string{"--user", "u"}},
+		{"backfill-derivatives stray argument", "backfill-derivatives", []string{"extra"}},
+		{"backfill-derivatives takes no user", "backfill-derivatives", []string{"--user", "u"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -502,6 +504,45 @@ func TestRunBackfillSizes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
 			err := runBackfillSizes(tt.ctx, &out, func(context.Context) (handlers.BackfillSizesResult, error) {
+				return tt.res, tt.runErr
+			})
+			assert.Equal(t, tt.wantOut, out.String())
+			if tt.wantErr == "" {
+				assert.NoError(t, err, "exit 0")
+				return
+			}
+			require.Error(t, err, "runSubcommand exits 1 on an error from run")
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestRunBackfillDerivatives(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	const madeByServer = "the server makes them, one item at a time and newest first; its log says how far it got\n"
+	tests := []struct {
+		name    string
+		ctx     context.Context
+		res     handlers.BackfillDerivativesResult
+		runErr  error
+		wantOut string
+		wantErr string
+	}{
+		{"items queued", context.Background(),
+			handlers.BackfillDerivativesResult{Missing: 7, Enqueued: 4, Requeued: 2, Queued: 1}, nil,
+			"missing=7 enqueued=4 requeued=2 queued=1\n" + madeByServer, ""},
+		{"nothing missing", context.Background(), handlers.BackfillDerivativesResult{}, nil,
+			"missing=0 enqueued=0 requeued=0 queued=0\n", ""},
+		{"an error prints no counts", context.Background(), handlers.BackfillDerivativesResult{}, errors.New("queue derivatives: boom"),
+			"", "queue derivatives: boom"},
+		{"interrupted", cancelled, handlers.BackfillDerivativesResult{}, context.Canceled,
+			"", "interrupted; re-run backfill-derivatives to finish"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := runBackfillDerivatives(tt.ctx, &out, func(context.Context) (handlers.BackfillDerivativesResult, error) {
 				return tt.res, tt.runErr
 			})
 			assert.Equal(t, tt.wantOut, out.String())
