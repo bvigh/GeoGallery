@@ -63,7 +63,7 @@ vi.mock("@/components/MediaGalleryOverlay", async () => {
   return {
     MediaGalleryOverlay: (props: GalleryProps) => {
       gallery.props = props;
-      useCloseOnBack(props.onClose, gallery.history);
+      useCloseOnBack(() => props.onClose(null), gallery.history);
       return <div data-testid="trip-gallery" data-item={props.initialItemId ?? ""} />;
     },
   };
@@ -603,7 +603,7 @@ describe("ChecksView", () => {
       expect(onClose).not.toHaveBeenCalled();
       expect(screen.getByTestId("trip-gallery")).toBeInTheDocument();
 
-      act(() => gallery.props!.onClose());
+      act(() => gallery.props!.onClose(null));
       expect(screen.queryByTestId("trip-gallery")).not.toBeInTheDocument();
       expect(evidence.props).toMatchObject({ mediaId: "m2", position: "2 / 3" });
       expect(mockApi.checks).toHaveBeenCalledTimes(1);
@@ -616,7 +616,7 @@ describe("ChecksView", () => {
       await openSecondItem();
       act(() => evidence.props!.onShowInTrip!(trip, "m2"));
       act(change);
-      act(() => gallery.props!.onClose());
+      act(() => gallery.props!.onClose(null));
       expect(mockApi.checks).toHaveBeenCalledTimes(1);
 
       act(() => evidence.props!.onClose());
@@ -642,7 +642,7 @@ describe("ChecksView", () => {
       expect(window.location.pathname + window.location.search).toBe("/trips");
 
       // Closed with its own button, it hands the entry back the same way.
-      act(() => gallery.props!.onClose());
+      act(() => gallery.props!.onClose(null));
       await settle();
       expect(window.history.length).toBe(entries);
       expect(depth()).toBe(2);
@@ -713,7 +713,7 @@ describe("ChecksView", () => {
         ["stepping", () => evidence.props!.onNext!()],
         ["showing the item in its trip again, then closing it", () => {
           evidence.props!.onShowInTrip!(trip("t5", "Elsewhere"), "m2");
-          gallery.props!.onClose();
+          gallery.props!.onClose(null);
         }],
       ])("drops the notice on %s", async (_name, action) => {
         await changeTime([trip("t5", "Elsewhere")], { tripId: null, itemId: "m2", notice: SHIFT_OUTCOME_UNKNOWN });
@@ -731,7 +731,7 @@ describe("ChecksView", () => {
 
       it("says nothing when the gallery stays or moves, and the user closes it", async () => {
         await changeTime([trip("t9", "Other")], { tripId: "t9", itemId: "m2", notice: SHIFT_OUTCOME_UNKNOWN });
-        act(() => gallery.props!.onClose());
+        act(() => gallery.props!.onClose(null));
         expect(evidence.props).toMatchObject({ mediaId: "m2", notice: null });
       });
 
@@ -739,7 +739,7 @@ describe("ChecksView", () => {
       it("runs the checks again once the evidence view closes", async () => {
         await changeTime([trip("t1", "Lakes 2023")], { tripId: "t1", itemId: "m2" });
         act(() => gallery.props!.onItemsChanged!());
-        act(() => gallery.props!.onClose());
+        act(() => gallery.props!.onClose(null));
         expect(mockApi.checks).toHaveBeenCalledTimes(1);
 
         act(() => evidence.props!.onClose());
@@ -766,7 +766,7 @@ describe("ChecksView", () => {
         mockApi.get.mockReturnValue(new Promise((resolve) => (answer = resolve)));
         const report = gallery.props!.onTimesChanged!;
         act(() => report({ tripId: "t9", itemId: "m2", notice: SHIFT_OUTCOME_UNKNOWN }));
-        act(() => gallery.props!.onClose());
+        act(() => gallery.props!.onClose(null));
 
         await act(async () => answer(trips));
         expect(screen.queryByTestId("trip-gallery")).not.toBeInTheDocument();
@@ -777,7 +777,7 @@ describe("ChecksView", () => {
     it("closes the trip with the evidence view, and opens a new finding without it", async () => {
       await openSecondItem();
       act(() => evidence.props!.onShowInTrip!(trip, "m2"));
-      act(() => gallery.props!.onClose());
+      act(() => gallery.props!.onClose(null));
       act(() => evidence.props!.onClose());
       await userEvent.click(await screen.findByRole("button", { name: "Open 3 estimates" }));
       expect(screen.queryByTestId("trip-gallery")).not.toBeInTheDocument();

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   CalendarClock,
@@ -13,7 +13,8 @@ import {
   Rotate3d,
   Trash2,
 } from "lucide-react";
-import { Marker } from "react-leaflet";
+import L from "leaflet";
+import { CircleMarker, Marker } from "react-leaflet";
 import type { MediaItem, SetTakenAtResult, ShiftTimesResult, SlideshowEntry } from "@/types";
 import { api, ApiError } from "@/api/client";
 import { keyBelongsToDialog } from "@/lib/dialogKeys";
@@ -32,7 +33,7 @@ import { ShiftTimesDialog } from "@/components/ShiftTimesDialog";
 import { SlideshowPlayer } from "@/components/slideshow/SlideshowPlayer";
 import { EditViewModal } from "@/components/viewer/EditViewModal";
 import { GalleryMapController } from "@/components/map/GalleryMapController";
-import { CURRENT_MARKER_ICON, galleryMarkerIcon } from "@/components/map/galleryMarkers";
+import { CURRENT_MARKER_ICON, markerColor } from "@/components/map/galleryMarkers";
 import { MiniMapOverlay, type MiniMapSize } from "@/components/map/MiniMapOverlay";
 import { TOP_MARKER_Z_INDEX_OFFSET } from "@/components/map/markers";
 import Panorama360 from "@/components/viewer/Panorama360";
@@ -40,7 +41,7 @@ import Video360 from "@/components/viewer/Video360";
 import { FullSizeVideo } from "@/components/viewer/FullSizeVideo";
 import VideoDecodeNotice from "@/components/viewer/VideoDecodeNotice";
 import { ZoomableImage } from "@/components/viewer/ZoomableImage";
-import { GALLERY_SETTINGS, galleryEntries } from "@/lib/slideshow";
+import { GALLERY_SETTINGS, galleryEntries, isHeic } from "@/lib/slideshow";
 import { browserTimeZone, formatInstant } from "@/lib/time";
 import { SHIFT_OUTCOME_UNKNOWN, shiftedMessage, shiftInstant, timeSavedMessage } from "@/lib/timeEdit";
 import { useVideoDecodeCheck } from "@/lib/video";
@@ -114,6 +115,19 @@ function NavButton({
 
 type MediaParams = Record<string, string | string[]>;
 
+// What the gallery calls the set it shows, in its notices.
+// What the gallery lists. The Library's lists what its filters select, which may leave out an item
+// that is in the library.
+const SET_NAMES: Record<GalleryTab, string> = { library: "the list", trips: "this trip", albums: "this album" };
+
+// A photo most browsers cannot decode (HEIC, HEIF) is shown from its JPEG preview, once the server
+// has made one.
+async function viewableUrl(item: MediaItem): Promise<string> {
+  if (item.media_type !== "photo" || !isHeic(item.filename)) return api.getMediaUrl(item.id);
+  const { url, preview_url } = await api.getMediaUrls(item.id);
+  return preview_url ?? url;
+}
+
 function sortByTakenAt(items: MediaItem[]): MediaItem[] {
   return [...items].sort((a, b) => {
     if (!a.taken_at && !b.taken_at) return 0;
@@ -123,6 +137,34 @@ function sortByTakenAt(items: MediaItem[]): MediaItem[] {
   });
 }
 
+// The gallery's located items as dots on one canvas, the gallery's colours: a gallery can hold a
+// whole library, and an element per item would cost seconds to mount and a render of every marker
+// on each step. Memoised on the list and a click handler that never changes, so a step renders
+// none of them again. A click on a dot shows its item.
+const GalleryDots = memo(function GalleryDots({
+  items,
+  onPick,
+}: {
+  items: readonly MediaItem[];
+  onPick: (item: MediaItem) => void;
+}) {
+  const canvas = useMemo(() => L.canvas({ padding: 0.5 }), []);
+  return (
+    <>
+      {items.map((m) => (
+        <CircleMarker
+          key={m.id}
+          center={[m.lat!, m.lng!]}
+          radius={5}
+          renderer={canvas}
+          pathOptions={{ color: "#fff", weight: 2, fillColor: markerColor(m), fillOpacity: 1 }}
+          eventHandlers={{ click: () => onPick(m) }}
+        />
+      ))}
+    </>
+  );
+});
+
 // ── Main component ────────────────────────────────────────────────────────────
 
 interface Props {
@@ -130,15 +172,17 @@ interface Props {
   subtitle?: string;
   // Query params for GET /api/media, e.g. { trip_id } or { album_id }.
   params: MediaParams;
-  onClose: () => void;
+  // Called with the item the gallery was on (null when it closed because its last item was
+  // dropped), so a grid under it can show that item.
+  onClose: (lastItemId: string | null) => void;
   onMediaDeleted?: () => void;
   // Album galleries: whether the caller may take this item out of the album,
   // and how. The overlay drops the item from its list once the promise resolves.
   canRemoveFromAlbum?: (item: MediaItem) => boolean;
   onRemoveFromAlbum?: (item: MediaItem) => Promise<void>;
-  // The gallery's place in the URL: its tab and trip or album. The URL then names the current item
-  // too, so a reload or a copied link opens the gallery on it again.
-  route?: { tab: GalleryTab; collectionId: string };
+  // The gallery's place in the URL: its tab, and its trip or album (null on the Library). The URL
+  // then names the current item too, so a reload or a copied link opens the gallery on it again.
+  route?: { tab: GalleryTab; collectionId: string | null };
   // The item to open on, from the URL. When it is not in the list, the gallery opens on the first
   // item and says so.
   initialItemId?: string | null;
@@ -149,6 +193,9 @@ interface Props {
   // Called when an own item's location may have changed: a location saved, a re-match from the
   // evidence view, or a capture time changed. The list itself is fetched again either way.
   onItemsChanged?: () => void;
+  // Called when an item left the gallery's list: deleted, removed from the album, or unticked from
+  // the album the gallery shows. A grid under the gallery loads its list again.
+  onItemDropped?: () => void;
   // Called after a capture time changed, here or in the evidence view. Trip detection then ran
   // again, and gives every trip nobody edited a new ID: the trip this gallery shows may be gone.
   // The hint says where the change put the items, for the page to move the gallery there.
@@ -176,6 +223,7 @@ export function MediaGalleryOverlay({
   initialItemId = null,
   inUrl = true,
   onItemsChanged,
+  onItemDropped,
   onTimesChanged,
 }: Props) {
   const user = useCurrentUser();
@@ -243,8 +291,10 @@ export function MediaGalleryOverlay({
   // The phone's back gesture closes the gallery instead of leaving the app. Until the first list is
   // in, the URL keeps the item it was opened on; while new params load, the current one.
   const urlItemId = currentItem?.id ?? (loading ? initialItemId : null);
+  // Every way of closing tells the host which item the gallery was on.
+  const close = () => onClose(currentIdRef.current);
   useCloseOnBack(
-    onClose,
+    close,
     true,
     route && inUrl ? routeUrl(galleryRoute(route.tab, route.collectionId, urlItemId)) : null
   );
@@ -294,7 +344,7 @@ export function MediaGalleryOverlay({
 
     async function loadUrl(i: MediaItem): Promise<string> {
       if (urlCache.current.has(i.id)) return urlCache.current.get(i.id)!;
-      const url = await api.getMediaUrl(i.id);
+      const url = await viewableUrl(i);
       urlCache.current.set(i.id, url);
       return url;
     }
@@ -345,7 +395,7 @@ export function MediaGalleryOverlay({
     if (items.length === 0) {
       if (dropped.current && !loading) {
         dropped.current = false;
-        onClose();
+        onClose(null);
       }
       return;
     }
@@ -366,6 +416,10 @@ export function MediaGalleryOverlay({
     const index = items.findIndex((m) => m.id === item.id);
     if (index !== -1) goTo(index);
   }
+  // The same handler on every render, for the memoised dots.
+  const markerClickRef = useRef(handleMarkerClick);
+  markerClickRef.current = handleMarkerClick;
+  const pickDot = useCallback((item: MediaItem) => markerClickRef.current(item), []);
 
   // Plays the gallery's items as a slideshow, from the item on screen.
   function openSlideshow() {
@@ -486,6 +540,7 @@ export function MediaGalleryOverlay({
   function dropItem(id: string) {
     dropped.current = true;
     setItems((prev) => prev.filter((i) => i.id !== id));
+    onItemDropped?.();
   }
 
   async function runItemAction(item: MediaItem, action: () => Promise<void>) {
@@ -537,7 +592,8 @@ export function MediaGalleryOverlay({
     if (!added && paramsRef.current.album_id === albumId) dropItem(item.id);
   }
 
-  const itemsWithGps = items.filter((m) => m.lat !== null && m.lng !== null);
+  // One array per list, so the map's dots render again only when the list changes.
+  const itemsWithGps = useMemo(() => items.filter((m) => m.lat !== null && m.lng !== null), [items]);
   // Shared items are read-only: the backend 404s their writes, so hide the controls.
   const isOwn = currentItem?.owner_id === user.id;
   const canRemove = !!currentItem && !!onRemoveFromAlbum && !!canRemoveFromAlbum?.(currentItem);
@@ -596,7 +652,7 @@ export function MediaGalleryOverlay({
         if (e.key === "Escape") setEditing(null);
         return;
       }
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") close();
       if (e.key === "ArrowLeft") goPrev();
       if (e.key === "ArrowRight") goNext();
     }
@@ -629,7 +685,7 @@ export function MediaGalleryOverlay({
         <Panorama360
           key={currentItem.id}
           url={currentUrl}
-          onClose={onClose}
+          onClose={close}
           contained
           initialYaw={currentItem.initial_yaw}
           initialPitch={currentItem.initial_pitch}
@@ -642,7 +698,7 @@ export function MediaGalleryOverlay({
         <Video360
           key={currentItem.id}
           url={currentUrl}
-          onClose={onClose}
+          onClose={close}
           contained
           initialYaw={currentItem.initial_yaw}
           initialPitch={currentItem.initial_pitch}
@@ -817,7 +873,7 @@ export function MediaGalleryOverlay({
             )}
             <button
               className="flex items-center justify-center text-2xl leading-none text-white hover:opacity-70 touch:min-h-11 touch:min-w-11"
-              onClick={onClose}
+              onClick={close}
               aria-label="Close gallery"
             >
               ✕
@@ -853,12 +909,12 @@ export function MediaGalleryOverlay({
               )}
               {itemMissing && (
                 <div role="status" className="max-w-full rounded-lg bg-black/70 px-3 py-1 text-xs text-white sm:max-w-sm">
-                  That item is not in this {route?.tab === "trips" ? "trip" : "album"}.
+                  That item is not in {SET_NAMES[route?.tab ?? "albums"]}.
                 </div>
               )}
               {itemLeft && (
                 <div role="status" className="max-w-full rounded-lg bg-black/70 px-3 py-1 text-xs text-white sm:max-w-sm">
-                  The item you were on is no longer in this {route?.tab === "trips" ? "trip" : "album"}.
+                  The item you were on is no longer in {SET_NAMES[route?.tab ?? "albums"]}.
                 </div>
               )}
               {timeNotice && (
@@ -957,15 +1013,17 @@ export function MediaGalleryOverlay({
                 onSizeChange={setMapSize}
               >
                 <GalleryMapController items={itemsWithGps} currentItem={currentItem} />
-                {itemsWithGps.map((m) => (
+                <GalleryDots items={itemsWithGps} onPick={pickDot} />
+                {/* The item on screen: the green marker over its dot. */}
+                {currentItem.lat !== null && currentItem.lng !== null && (
                   <Marker
-                    key={m.id}
-                    position={[m.lat!, m.lng!]}
-                    icon={m.id === currentItem.id ? CURRENT_MARKER_ICON : galleryMarkerIcon(m)}
-                    zIndexOffset={m.id === currentItem.id ? TOP_MARKER_Z_INDEX_OFFSET : 0}
-                    eventHandlers={{ click: () => handleMarkerClick(m) }}
+                    position={[currentItem.lat, currentItem.lng]}
+                    icon={CURRENT_MARKER_ICON}
+                    zIndexOffset={TOP_MARKER_Z_INDEX_OFFSET}
+                    interactive={false}
+                    keyboard={false}
                   />
-                ))}
+                )}
               </MiniMapOverlay>
             )}
           </div>

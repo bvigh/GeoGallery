@@ -8,6 +8,8 @@ import { currentRoute } from "@/lib/routes";
 import { matchesSearch, SEARCH_MIN_ITEMS } from "@/lib/search";
 import type { Album, AlbumMember, DirectoryUser, MediaItem } from "@/types";
 import { useCurrentUser } from "@/components/auth/AuthContext";
+import { CollectionGridView } from "@/components/grid/CollectionGridView";
+import type { MediaGridHandle } from "@/components/grid/MediaGrid";
 import { MediaGalleryOverlay } from "@/components/MediaGalleryOverlay";
 import { SearchInput } from "@/components/SearchInput";
 import {
@@ -357,15 +359,23 @@ function MembersPanel({
   );
 }
 
-// The open gallery: its album, and from the URL the item to open on.
-interface Gallery {
+// The open album's grid, and the gallery open over it with the item it opened on (a cell, or the
+// URL's item).
+interface Grid {
   id: string;
-  itemId: string | null;
+}
+interface Gallery {
+  itemId: string;
+}
+
+function gridFromUrl(): Grid | null {
+  const route = currentRoute();
+  return route.tab === "albums" && route.collectionId !== null ? { id: route.collectionId } : null;
 }
 
 function galleryFromUrl(): Gallery | null {
   const route = currentRoute();
-  return route.tab === "albums" && route.collectionId !== null ? { id: route.collectionId, itemId: route.itemId } : null;
+  return route.tab === "albums" && route.collectionId !== null && route.itemId !== null ? { itemId: route.itemId } : null;
 }
 
 export function AlbumsPage() {
@@ -373,14 +383,21 @@ export function AlbumsPage() {
   const [albums, setAlbums] = useState<Album[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  // Ids, not Album objects, so the gallery and dialog follow refreshed counts and names.
+  // Ids, not Album objects, so the grid, the gallery and the dialog follow refreshed counts and names.
+  const [grid, setGrid] = useState<Grid | null>(gridFromUrl);
   const [gallery, setGallery] = useState<Gallery | null>(galleryFromUrl);
   const [membersId, setMembersId] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [lastViewed, rememberViewed] = useLastViewed(me.id, "albums");
   const lastViewedCard = useRef<HTMLElement>(null);
-  useRevealLastViewed(lastViewedCard, albums !== null && gallery === null);
+  useRevealLastViewed(lastViewedCard, albums !== null && grid === null);
+  // As last rendered, for back and forward, which report before the views they closed have rendered.
+  const gridRef = useRef(grid);
+  gridRef.current = grid;
+  const galleryRef = useRef(gallery);
+  galleryRef.current = gallery;
+  const gridHandle = useRef<MediaGridHandle>(null);
 
   const load = useCallback(() => {
     api
@@ -394,24 +411,45 @@ export function AlbumsPage() {
 
   useEffect(load, [load]);
 
-  const galleryAlbum = albums?.find((a) => a.id === gallery?.id) ?? null;
+  const gridAlbum = albums?.find((a) => a.id === grid?.id) ?? null;
+  const subtitle = !gridAlbum || gridAlbum.is_owner ? undefined : `by ${gridAlbum.owner_name ?? "another user"}`;
   const membersAlbum = albums?.find((a) => a.id === membersId) ?? null;
 
-  // The album left the list: deleted, or the caller is no longer a member. That is also how a
-  // gallery from the URL learns that its album was never readable.
+  // The album left the list: deleted, or the caller is no longer a member. That is also how a grid
+  // from the URL learns that its album was never readable. The gallery over it goes too.
   useEffect(() => {
-    if (gallery === null || albums === null || albums.some((a) => a.id === gallery.id)) return;
+    if (grid === null || albums === null || albums.some((a) => a.id === grid.id)) return;
+    setGrid(null);
     setGallery(null);
     setError("That album is not available: it was deleted, or you are not a member.");
-  }, [albums, gallery]);
+  }, [albums, grid]);
 
-  // Back or forward onto a gallery's entry while none is open (forward after back): open it again
-  // on the URL's item. It takes that entry over, as this runs before history is brought in line.
-  // An album no longer in the list never renders the gallery, and the effect above says why.
+  // Back or forward onto the entry of a grid, or of the gallery over it, while they are closed
+  // (forward after back): open them again, the gallery on the URL's item. They take those entries
+  // over, as this runs before history is brought in line. An album no longer in the list never
+  // renders them, and the effect above says why.
   useHistoryChange(() => {
-    const next = galleryFromUrl();
-    if (next !== null) setGallery((open) => open ?? next);
+    const route = currentRoute();
+    if (route.tab !== "albums" || route.collectionId === null) return;
+    const { collectionId, itemId } = route;
+    if (gridRef.current === null) setGrid((open) => open ?? { id: collectionId });
+    if (itemId !== null && galleryRef.current === null) setGallery((open) => open ?? { itemId });
   });
+
+  // The album is the one marked on the list, and its counts may have changed meanwhile.
+  const closeGrid = useCallback(() => {
+    const open = gridRef.current;
+    if (open) rememberViewed(open.id);
+    setGrid(null);
+    setGallery(null);
+    load();
+  }, [rememberViewed, load]);
+
+  // Back on the grid where it was, on the item the gallery was on.
+  const closeGallery = (lastItemId: string | null) => {
+    setGallery(null);
+    if (lastItemId !== null) gridHandle.current?.focusItem(lastItemId);
+  };
 
   const startRename = (album: Album) => {
     setRenaming(album.id);
@@ -446,7 +484,8 @@ export function AlbumsPage() {
     load();
   };
 
-  // Rejecting keeps the item in the gallery, which shows the error; it stays here once the gallery closes.
+  // Rejecting keeps the item in the gallery, which shows the error; it stays here once the album
+  // closes.
   const removeItem = async (albumId: string, item: MediaItem) => {
     setError(null);
     try {
@@ -487,7 +526,7 @@ export function AlbumsPage() {
             className={`cursor-pointer rounded-lg border bg-card p-4 shadow-sm transition-colors hover:bg-accent ${
               album.id === lastViewed ? LAST_VIEWED_CLASS : ""
             }`}
-            onClick={() => renaming !== album.id && setGallery({ id: album.id, itemId: null })}
+            onClick={() => renaming !== album.id && setGrid({ id: album.id })}
           >
             {renaming === album.id ? (
               <form
@@ -606,24 +645,48 @@ export function AlbumsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Opened from the URL, the gallery is open before the list says what the album is. */}
-      {gallery && (galleryAlbum || albums === null) && (
+      {/* Opened from the URL, the grid and the gallery are open before the list says what the
+          album is. The grid, then the gallery over it: siblings in this order, so that a link to
+          the gallery opens both and each takes its own history entry (history.ts restores them in
+          order). */}
+      {grid && (gridAlbum || albums === null) && (
+        <CollectionGridView
+          ref={gridHandle}
+          tab="albums"
+          collectionId={grid.id}
+          title={gridAlbum?.name ?? ""}
+          subtitle={subtitle}
+          count={gridAlbum?.media_count ?? null}
+          params={{ album_id: grid.id }}
+          covered={gallery !== null}
+          onOpen={(item) => setGallery({ itemId: item.id })}
+          onClose={closeGrid}
+        />
+      )}
+      {grid && gallery && (gridAlbum || albums === null) && (
         <MediaGalleryOverlay
-          title={galleryAlbum?.name ?? ""}
-          subtitle={!galleryAlbum || galleryAlbum.is_owner ? undefined : `by ${galleryAlbum.owner_name ?? "another user"}`}
-          params={{ album_id: gallery.id }}
-          route={{ tab: "albums", collectionId: gallery.id }}
+          title={gridAlbum?.name ?? ""}
+          subtitle={subtitle}
+          params={{ album_id: grid.id }}
+          route={{ tab: "albums", collectionId: grid.id }}
           initialItemId={gallery.itemId}
-          onClose={() => {
-            rememberViewed(gallery.id);
-            setGallery(null);
+          onClose={closeGallery}
+          onMediaDeleted={load}
+          // An item unticked in the album menu, deleted or removed: the grid and the grid's count
+          // (the album's media_count) follow.
+          onItemDropped={() => {
+            gridHandle.current?.reload();
             load();
           }}
           // The album owner may remove any item, a member only their own.
-          canRemoveFromAlbum={(item) => !!galleryAlbum?.is_owner || item.owner_id === me.id}
-          onRemoveFromAlbum={(item) => removeItem(gallery.id, item)}
-          // An album keeps its items, but its dates follow their capture times.
-          onTimesChanged={() => load()}
+          canRemoveFromAlbum={(item) => !!gridAlbum?.is_owner || item.owner_id === me.id}
+          onRemoveFromAlbum={(item) => removeItem(grid.id, item)}
+          // An album keeps its items, but its dates follow their capture times, and so does the
+          // grid's order.
+          onTimesChanged={() => {
+            load();
+            gridHandle.current?.reload();
+          }}
         />
       )}
     </div>

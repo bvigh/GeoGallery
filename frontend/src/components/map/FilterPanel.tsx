@@ -4,6 +4,7 @@ import { emptyFilters } from "@/lib/filters";
 import { matchesSearch, SEARCH_MIN_ITEMS } from "@/lib/search";
 import { groupTripsByYear } from "@/lib/trips";
 import { SearchInput } from "@/components/SearchInput";
+import { cn } from "@/lib/utils";
 
 const ALL_MEDIA_TYPES: MediaItem["media_type"][] = ["photo", "video", "photo_360", "video_360"];
 
@@ -286,15 +287,31 @@ export function FilterFields({ trips, albums, filters, onChange, activeCount }: 
   );
 }
 
-// The panel reaches at most 1rem above the bottom of the positioned parent and scrolls inside:
-// a phone held sideways leaves it only ~300 px. The column is as tall as the parent but lets the
-// pointer through beside the toggle and the panel. z-[900]: on a phone, the open panel covers
-// the map page's item sheet (z-[800]) instead of hiding under it.
-export function FilterPanel({ trips, albums, filters, onChange, activeCount }: Props) {
+// placement "corner" (the map): in the positioned parent's top left corner. The panel reaches at
+// most 1rem above the bottom of the parent and scrolls inside: a phone held sideways leaves it only
+// ~300 px. The column is as tall as the parent but lets the pointer through beside the toggle and
+// the panel. z-[900]: on a phone, the open panel covers the map page's item sheet (z-[800])
+// instead of hiding under it.
+// placement "inline" (the Library's header): the toggle in the flow, the panel dropping down over
+// what is below it, as tall as the screen leaves room for.
+export function FilterPanel({
+  trips,
+  albums,
+  filters,
+  onChange,
+  activeCount,
+  placement = "corner",
+}: Props & { placement?: "corner" | "inline" }) {
   const [open, setOpen] = useState(false);
+  const inline = placement === "inline";
 
   return (
-    <div className="pointer-events-none absolute bottom-4 left-4 top-4 z-[900] flex flex-col items-start gap-1">
+    <div
+      className={cn(
+        "pointer-events-none z-[900] flex flex-col items-start gap-1",
+        inline ? "relative" : "absolute bottom-4 left-4 top-4"
+      )}
+    >
       <button
         onClick={() => setOpen((o) => !o)}
         className="pointer-events-auto flex shrink-0 items-center gap-1 rounded-lg border bg-background px-3 py-1.5 text-sm shadow-lg hover:bg-muted touch:min-h-11"
@@ -309,7 +326,13 @@ export function FilterPanel({ trips, albums, filters, onChange, activeCount }: P
       </button>
 
       {open && (
-        <div className="pointer-events-auto flex min-h-0 w-[min(18rem,calc(100vw-2rem))] flex-col rounded-lg border bg-background shadow-lg sm:w-64">
+        <div
+          className={cn(
+            "pointer-events-auto flex min-h-0 w-[min(18rem,calc(100vw-2rem))] flex-col rounded-lg border bg-background shadow-lg sm:w-64",
+            inline &&
+              "absolute left-0 top-full mt-1 max-h-[calc(100vh-9rem)] supports-[height:100dvh]:max-h-[calc(100dvh-9rem)]"
+          )}
+        >
           <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain p-3">
             <FilterFields trips={trips} albums={albums} filters={filters} onChange={onChange} activeCount={activeCount} />
           </div>

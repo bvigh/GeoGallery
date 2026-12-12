@@ -85,7 +85,7 @@ Data repairs on the existing deployments are operator work, not issues: the far 
 
 #38 is built: Settings → "Video sound" starts every full-size player's video muted or with sound, with sound by default. 360° videos follow it too; they used to start muted, so they could play before the page had a click. A browser that allows no sound yet still starts one muted.
 
-`docs/search.md` designs search in four steps; its questions were settled on 2026-11-22. Thumbnails and grids (#98) come first: search results need them, and trips, albums and a new Library tab gain a grid on the way. Text search (#35) follows, then visual search (#99), which needs pgvector (#97). The new database image is worth having on its own, for two more years of security fixes, so it can go in at any time before. Labels (#34), comments (#37) and transcripts (#52) become searchable text once they exist.
+`docs/search.md` designs search in four steps; its questions were settled on 2026-11-22. Thumbnails and grids (#98) come first: search results need them, and trips, albums and a new Library tab gain a grid on the way. Text search (#35) follows, then visual search (#99), which needs pgvector (#97). The new database image is worth having on its own, for two more years of security fixes, so it can go in at any time before. Labels (#34), comments (#37) and transcripts (#52) become searchable text once they exist. #98 is built: the server makes every item's tile and preview in the background, `server backfill-derivatives` queues those of the items stored before, and trips, albums and the new Library tab open a grid.
 
 Visual search is opt-in per user. Images and video frames are embedded on AWS Lambda in Frankfurt, on CPUs, so the server stays a CX23 and only encodes queries and makes thumbnails. The model is a base-size one, chosen between SigLIP 2 B/16 and SigLIP 1 i18n by a test of real queries: English and German work best, Polish and Hungarian less well, which does not justify a bigger server.
 
@@ -156,7 +156,7 @@ Each needs a design note before it can be estimated.
 - Albums in the challenge dialog (#81, built) and the pool's album rule (#83) go together; the count before creating (#84) follows the pool's rule.
 - Lint fix (#21) → CI (#47).
 - Gallery play (#102, built) → saved slideshows (#103) → pan and zoom (#104), music (#105).
-- Thumbnails and grids (#98) → saved slideshows (#103), whose editor shows tiles.
+- Thumbnails and grids (#98, built) → saved slideshows (#103), whose editor shows tiles.
 - "Why here?" (#61) → Checks page (#62), track overlay (#32), clock check (#63).
 - Clock check (#63) finds what #24 and #26 repair.
 

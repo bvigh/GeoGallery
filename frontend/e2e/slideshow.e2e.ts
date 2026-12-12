@@ -74,9 +74,15 @@ async function openTripGallery(page: Page) {
 
   // Videos start muted until the app has bob's video sound setting.
   const settings = page.waitForResponse((r) => r.url().endsWith("/api/me/settings") && r.ok());
+  // The trip's link opens its grid (the items as served, without tiles); the first cell opens the
+  // gallery on the first item.
   await page.goto(`/trips/${TRIP}`);
   await settings;
+  const cells = page.getByRole("grid").getByRole("gridcell");
+  await expect(cells).toHaveCount(4);
+  await cells.first().click();
   await expect(page.getByRole("button", { name: "Play slideshow" })).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/trips/${TRIP}\\?item=${ID(1)}$`));
 }
 
 const show = (page: Page) => page.getByRole("dialog", { name: "Slideshow: Iceland" });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { challengeRoute, galleryRoute, parseRoute, routeUrl, tabRoute, type Route } from "@/lib/routes";
+import { challengeRoute, galleryRoute, parseRoute, routeUrl, tabRoute, viewUrls, type Route } from "@/lib/routes";
 
 const TRIP = "0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11";
 const ITEM = "7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
@@ -7,6 +7,8 @@ const ITEM = "7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
 describe("parseRoute", () => {
   it.each<[string, string, Route]>([
     ["/", "", tabRoute("map")],
+    ["/library", "", tabRoute("library")],
+    ["/library", `?item=${ITEM}`, galleryRoute("library", null, ITEM)],
     ["/trips", "", tabRoute("trips")],
     ["/albums", "", tabRoute("albums")],
     ["/game", "", tabRoute("game")],
@@ -35,6 +37,8 @@ describe("parseRoute", () => {
     ["a malformed challenge ID", "/game/42", "", tabRoute("game")],
     ["an upper-case challenge ID", `/game/${TRIP.toUpperCase()}`, "", challengeRoute(TRIP)],
     ["an item without a gallery", "/albums", `?item=${ITEM}`, tabRoute("albums")],
+    ["a malformed Library item", "/library", "?item=42", tabRoute("library")],
+    ["an ID on the Library, which has no collections", `/library/${TRIP}`, `?item=${ITEM}`, galleryRoute("library", null, ITEM)],
   ])("reads %s leniently", (_name, pathname, search, route) => {
     expect(parseRoute(pathname, search)).toEqual(route);
   });
@@ -43,7 +47,13 @@ describe("parseRoute", () => {
 describe("routeUrl", () => {
   it.each<[Route, string]>([
     [tabRoute("map"), "/"],
+    [tabRoute("library"), "/library"],
+    [galleryRoute("library", null, ITEM), `/library?item=${ITEM}`],
+    // The Library has no collections: an ID given for one is not written.
+    [galleryRoute("library", TRIP, ITEM), `/library?item=${ITEM}`],
     [tabRoute("trips"), "/trips"],
+    // An item needs its trip's or album's grid.
+    [{ tab: "trips", collectionId: null, itemId: ITEM }, "/trips"],
     [tabRoute("admin"), "/admin"],
     [galleryRoute("trips", TRIP), `/trips/${TRIP}`],
     [galleryRoute("albums", TRIP, ITEM), `/albums/${TRIP}?item=${ITEM}`],
@@ -56,6 +66,8 @@ describe("routeUrl", () => {
   it("reads back what it writes", () => {
     for (const route of [
       tabRoute("upload"),
+      tabRoute("library"),
+      galleryRoute("library", null, ITEM),
       galleryRoute("albums", TRIP),
       galleryRoute("trips", TRIP, ITEM),
       challengeRoute(TRIP),
@@ -63,5 +75,20 @@ describe("routeUrl", () => {
       const url = new URL(routeUrl(route), "http://localhost");
       expect(parseRoute(url.pathname, url.search)).toEqual(route);
     }
+  });
+});
+
+describe("viewUrls", () => {
+  it.each<[string, Route, string[]]>([
+    ["a page alone", tabRoute("trips"), []],
+    ["the map", tabRoute("map"), []],
+    ["the Library alone", tabRoute("library"), []],
+    ["the Library's gallery", galleryRoute("library", null, ITEM), [`/library?item=${ITEM}`]],
+    ["a trip's grid", galleryRoute("trips", TRIP), [`/trips/${TRIP}`]],
+    ["a trip's grid with its gallery", galleryRoute("trips", TRIP, ITEM), [`/trips/${TRIP}`, `/trips/${TRIP}?item=${ITEM}`]],
+    ["an album's grid with its gallery", galleryRoute("albums", TRIP, ITEM), [`/albums/${TRIP}`, `/albums/${TRIP}?item=${ITEM}`]],
+    ["a challenge", challengeRoute(TRIP), [`/game/${TRIP}`]],
+  ])("lists the views of %s, outermost first", (_name, route, urls) => {
+    expect(viewUrls(route)).toEqual(urls);
   });
 });

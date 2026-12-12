@@ -17,6 +17,28 @@ export interface MediaItem {
   initial_fov?: number;
   keyframes?: OrientationKeyframe[];
   camera_model?: string | null; // the EXIF model; older backends omit it
+  // A video's length in seconds; null for photos and for videos not measured yet. Older backends
+  // omit it.
+  duration_sec?: number | null;
+  // Only with GET /api/media?include=tile: the item's tile, null until the server has made it (or
+  // when it could not).
+  tile?: MediaTile | null;
+}
+
+// A small WebP copy of an item for grids: its own aspect ratio, 480 px on the short side at most.
+// Its URL stays the same for hours, so the browser's cache keeps it.
+export interface MediaTile {
+  url: string;
+  width: number;
+  height: number;
+}
+
+// GET /api/media/{id}/url: the original, and a 2048-px JPEG preview without metadata (a 360° photo's
+// stays equirectangular, a video's is a poster frame), null until the server has made it. Both
+// last 15 minutes.
+export interface MediaUrls {
+  url: string;
+  preview_url: string | null;
 }
 
 export interface OrientationKeyframe {
