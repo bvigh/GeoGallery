@@ -51,6 +51,8 @@ export async function startVideo(video: HTMLVideoElement, muted: boolean): Promi
   return video.muted;
 }
 
-function isNotAllowed(e: unknown): boolean {
+// Whether a rejected play() was the browser refusing it (no click or key on the page yet), and not
+// a pause, a new source or a file it cannot play.
+export function isNotAllowed(e: unknown): boolean {
   return typeof e === "object" && e !== null && (e as { name?: unknown }).name === "NotAllowedError";
 }

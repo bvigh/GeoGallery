@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   CalendarClock,
   ChevronLeft,
@@ -8,12 +9,12 @@ import {
   FolderMinus,
   Info,
   MapPin,
+  Play,
   Rotate3d,
   Trash2,
 } from "lucide-react";
-import { Marker, useMap } from "react-leaflet";
-import L from "leaflet";
-import type { MediaItem, SetTakenAtResult, ShiftTimesResult } from "@/types";
+import { Marker } from "react-leaflet";
+import type { MediaItem, SetTakenAtResult, ShiftTimesResult, SlideshowEntry } from "@/types";
 import { api, ApiError } from "@/api/client";
 import { keyBelongsToDialog } from "@/lib/dialogKeys";
 import { useVideoKeys } from "@/lib/videoKeys";
@@ -28,7 +29,10 @@ import { EditTimeModal } from "@/components/EditTimeModal";
 import { GoToDate, PositionField } from "@/components/GalleryJump";
 import { EvidenceView } from "@/components/evidence/EvidenceView";
 import { ShiftTimesDialog } from "@/components/ShiftTimesDialog";
+import { SlideshowPlayer } from "@/components/slideshow/SlideshowPlayer";
 import { EditViewModal } from "@/components/viewer/EditViewModal";
+import { GalleryMapController } from "@/components/map/GalleryMapController";
+import { CURRENT_MARKER_ICON, galleryMarkerIcon } from "@/components/map/galleryMarkers";
 import { MiniMapOverlay, type MiniMapSize } from "@/components/map/MiniMapOverlay";
 import { TOP_MARKER_Z_INDEX_OFFSET } from "@/components/map/markers";
 import Panorama360 from "@/components/viewer/Panorama360";
@@ -36,75 +40,10 @@ import Video360 from "@/components/viewer/Video360";
 import { FullSizeVideo } from "@/components/viewer/FullSizeVideo";
 import VideoDecodeNotice from "@/components/viewer/VideoDecodeNotice";
 import { ZoomableImage } from "@/components/viewer/ZoomableImage";
+import { GALLERY_SETTINGS, galleryEntries } from "@/lib/slideshow";
 import { browserTimeZone, formatInstant } from "@/lib/time";
 import { SHIFT_OUTCOME_UNKNOWN, shiftedMessage, shiftInstant, timeSavedMessage } from "@/lib/timeEdit";
 import { useVideoDecodeCheck } from "@/lib/video";
-
-// ── Map helpers ──────────────────────────────────────────────────────────────
-
-function GalleryMapController({
-  items,
-  currentItem,
-}: {
-  items: MediaItem[];
-  currentItem: MediaItem;
-}) {
-  const map = useMap();
-  useEffect(() => {
-    function show(animate: boolean) {
-      if (currentItem.lat !== null && currentItem.lng !== null) {
-        if (animate) map.flyTo([currentItem.lat, currentItem.lng], 13, { animate: true, duration: 0.8 });
-        else map.setView([currentItem.lat, currentItem.lng], 13, { animate: false });
-      } else if (items.length > 0) {
-        const bounds = L.latLngBounds(items.map((m) => [m.lat!, m.lng!] as [number, number]));
-        // animate: true would force an animation Leaflet otherwise skips for a far jump.
-        map.fitBounds(bounds, animate ? { padding: [40, 40] } : { padding: [40, 40], animate: false });
-      }
-    }
-    // Leaflet's cached size, which flyTo and fitBounds use: a window resize while the map is hidden
-    // (display: none) caches 0×0. flyTo then throws on NaN maths and fitBounds sets zoom to Infinity.
-    const sized = () => {
-      const size = map.getSize();
-      return size.x > 0 && size.y > 0;
-    };
-    if (sized()) {
-      show(true);
-      return;
-    }
-    // Hidden, or mounted hidden: invalidateSize fires 'resize' once the map is shown and measured.
-    // Moving to another item replaces the listener, so only the latest target applies.
-    const onResize = () => {
-      if (!sized()) return;
-      map.off("resize", onResize);
-      show(false);
-    };
-    map.on("resize", onResize);
-    return () => {
-      map.off("resize", onResize);
-    };
-  }, [currentItem.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  return null;
-}
-
-// ── Marker icons ─────────────────────────────────────────────────────────────
-
-const currentMarkerIcon = L.divIcon({
-  className: "",
-  html: `<div style="width:16px;height:16px;border-radius:50%;background:#22c55e;border:2px solid white;box-shadow:0 2px 6px rgba(0,0,0,0.5)"></div>`,
-  iconSize: [16, 16],
-  iconAnchor: [8, 8],
-});
-
-function markerIcon(item: MediaItem) {
-  const color =
-    item.gps_confidence !== null && item.gps_confidence < 0.9 ? "#f97316" : "#3b82f6";
-  return L.divIcon({
-    className: "",
-    html: `<div style="width:12px;height:12px;border-radius:50%;background:${color};border:2px solid white;box-shadow:0 1px 3px rgba(0,0,0,.4)"></div>`,
-    iconSize: [12, 12],
-    iconAnchor: [6, 6],
-  });
-}
 
 // ── Controls ─────────────────────────────────────────────────────────────────
 
@@ -122,6 +61,10 @@ const LABEL_CLEARANCE: Record<MiniMapSize, string> = {
 // The visible icon stays small; on touch the target grows to 44px.
 const toolButton =
   "flex items-center justify-center text-white/60 hover:text-white disabled:opacity-40 touch:min-h-11 touch:min-w-11";
+
+// A gallery-wide action under the title: a small pill, 44px high on touch.
+const pillButton =
+  "pointer-events-auto flex items-center gap-1.5 rounded-full bg-black/50 px-3 py-1 text-xs text-white/80 hover:bg-black/70 hover:text-white touch:min-h-11";
 
 function NavButton({
   direction,
@@ -267,6 +210,10 @@ export function MediaGalleryOverlay({
   const [timeNotice, setTimeNotice] = useState<string | null>(null);
   // Not an editor kind: the view steps between items by itself, so it is not tied to one.
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  // The slideshow over the gallery: its entries as the list was when it opened, and where it starts.
+  // A later setItems (keyframes arriving, a refresh) leaves it alone, so it cannot restart the show.
+  const [slideshow, setSlideshow] = useState<{ entries: SlideshowEntry[]; startIndex: number } | null>(null);
+  const showOpen = slideshow !== null;
   // The size chosen with the map's buttons; it outlives the map, which unmounts while loading.
   const [mapSize, setMapSize] = useState<MiniMapSize>("small");
   const urlCache = useRef<Map<string, string>>(new Map());
@@ -338,8 +285,10 @@ export function MediaGalleryOverlay({
   // Lazy-load URL for current item, prefetch neighbors; fetch keyframes for video_360
   useEffect(() => {
     const item = items[currentIndex];
-    // Out of range for one commit after an item is dropped, until the index is clamped.
-    if (!item) return;
+    // Out of range for one commit after an item is dropped, until the index is clamped. Under the
+    // slideshow the gallery shows no item; this runs again when the show closes, and fetches the
+    // current item's URL afresh.
+    if (!item || showOpen) return;
     // A late answer for an item the user moved away from must not replace the current one.
     let cancelled = false;
 
@@ -389,7 +338,7 @@ export function MediaGalleryOverlay({
     return () => {
       cancelled = true;
     };
-  }, [currentIndex, items]);
+  }, [currentIndex, items, showOpen]);
 
   // Dropping items can leave the index past the end; close once the last one is gone.
   useLayoutEffect(() => {
@@ -416,6 +365,28 @@ export function MediaGalleryOverlay({
   function handleMarkerClick(item: MediaItem) {
     const index = items.findIndex((m) => m.id === item.id);
     if (index !== -1) goTo(index);
+  }
+
+  // Plays the gallery's items as a slideshow, from the item on screen.
+  function openSlideshow() {
+    if (!currentItem) return;
+    const startIndex = Math.min(currentIndex, items.length - 1);
+    // flushSync: the player mounts inside this click, where its video elements may be given sound.
+    flushSync(() => setSlideshow({ entries: galleryEntries(items), startIndex }));
+  }
+
+  // Back on the item the show was on, by ID: a refresh may have reordered the list meanwhile. An
+  // item that left the list (a removal that finished under the show) leaves the gallery where it was.
+  function closeSlideshow(index: number) {
+    if (!slideshow) return;
+    const id = slideshow.entries[index]?.item.id;
+    // The gallery's URLs have no age, and a long show outlives their 15 minutes. Without the state
+    // cleared too, the viewer would mount on the old URL for the commit before the fetch starts.
+    urlCache.current.clear();
+    setUrlState(null);
+    setSlideshow(null);
+    const at = id === undefined ? -1 : items.findIndex((m) => m.id === id);
+    if (at >= 0 && at !== currentIndex) goTo(at);
   }
 
   function applyManualLocation(id: string, lat: number, lng: number) {
@@ -610,8 +581,8 @@ export function MediaGalleryOverlay({
 
   // Keyboard navigation
   useEffect(() => {
-    // The evidence view covers the gallery and handles the keys itself.
-    if (evidenceOpen) return;
+    // The evidence view and the slideshow cover the gallery and handle the keys themselves.
+    if (evidenceOpen || showOpen) return;
     function onKey(e: KeyboardEvent) {
       const tag = (e.target as HTMLElement)?.tagName;
       const editable = (e.target as HTMLElement)?.isContentEditable;
@@ -631,15 +602,17 @@ export function MediaGalleryOverlay({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, currentIndex, items.length, editorOpen, evidenceOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [onClose, currentIndex, items.length, editorOpen, evidenceOpen, showOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Not under an editor or the evidence view: their keys must not play the item they cover. Under
-  // a dialog (the shift dialog, the time editor) keyBelongsToDialog keeps them off as well.
-  const videoKeys = useVideoKeys(videoRef, !editorOpen && !evidenceOpen);
+  // Not under an editor, the evidence view or the slideshow: their keys must not play the item they
+  // cover, and the show takes Space and M itself. Under a dialog (the shift dialog, the time editor)
+  // keyBelongsToDialog keeps them off as well.
+  const videoKeys = useVideoKeys(videoRef, !editorOpen && !evidenceOpen && !showOpen);
 
   function renderMedia() {
-    // Under the evidence view a video would keep its sound and a 360° viewer its WebGL context.
-    if (!currentItem || evidenceOpen) return null;
+    // Under the evidence view or the slideshow a video would keep its sound and a 360° viewer its
+    // WebGL context: the show plays its own video and builds its own sphere.
+    if (!currentItem || evidenceOpen || showOpen) return null;
     if (!currentUrl) {
       return (
         <div className="flex h-full items-center justify-center text-white/40 text-sm">
@@ -853,19 +826,25 @@ export function MediaGalleryOverlay({
 
           {/* Below the header row, so on a phone they get the full width, not the strip left
               of the toolbar. */}
-          {((currentItem && !isOwn) || actionError || itemMissing || itemLeft || canShift || timeNotice) && (
+          {(showItems || (currentItem && !isOwn) || actionError || itemMissing || itemLeft || timeNotice) && (
             <div className="absolute left-0 top-full mt-1 flex max-w-full flex-col items-start gap-1">
-              {/* A gallery-wide action, so under the title rather than in the item's toolbar, which
-                  has no room for it on a phone. */}
-              {canShift && (
-                <button
-                  type="button"
-                  className="pointer-events-auto flex items-center gap-1.5 rounded-full bg-black/50 px-3 py-1 text-xs text-white/80 hover:bg-black/70 hover:text-white touch:min-h-11"
-                  onClick={() => setShiftOpen(true)}
-                >
-                  <CalendarClock className="h-4 w-4" aria-hidden="true" />
-                  Shift times…
-                </button>
+              {/* The gallery-wide actions, so under the title rather than in the item's toolbar,
+                  which has no room for them on a phone. One row, wrapping where it is too narrow.
+                  Any item can be played; only a list with times to shift (so with an item) offers
+                  the shift. */}
+              {showItems && (
+                <div className="flex max-w-full flex-wrap gap-1">
+                  <button type="button" className={pillButton} onClick={openSlideshow}>
+                    <Play className="h-4 w-4" aria-hidden="true" />
+                    Play slideshow
+                  </button>
+                  {canShift && (
+                    <button type="button" className={pillButton} onClick={() => setShiftOpen(true)}>
+                      <CalendarClock className="h-4 w-4" aria-hidden="true" />
+                      Shift times…
+                    </button>
+                  )}
+                </div>
               )}
               {currentItem && !isOwn && (
                 <div className="max-w-full truncate rounded-full bg-black/50 px-3 py-1 text-xs text-white/80">
@@ -982,7 +961,7 @@ export function MediaGalleryOverlay({
                   <Marker
                     key={m.id}
                     position={[m.lat!, m.lng!]}
-                    icon={m.id === currentItem.id ? currentMarkerIcon : markerIcon(m)}
+                    icon={m.id === currentItem.id ? CURRENT_MARKER_ICON : galleryMarkerIcon(m)}
                     zIndexOffset={m.id === currentItem.id ? TOP_MARKER_Z_INDEX_OFFSET : 0}
                     eventHandlers={{ click: () => handleMarkerClick(m) }}
                   />
@@ -1042,6 +1021,19 @@ export function MediaGalleryOverlay({
           url={currentUrl}
           onClose={() => setEditing(null)}
           onSaved={(updated) => handleViewSaved(currentItem.id, updated)}
+        />
+      )}
+
+      {/* Last, so it covers the gallery's controls and map. The gallery's own place (its item, its
+          URL, its map) does not follow the show; it goes to the show's item when the show closes. */}
+      {slideshow && (
+        <SlideshowPlayer
+          title={title}
+          entries={slideshow.entries}
+          settings={GALLERY_SETTINGS}
+          startIndex={slideshow.startIndex}
+          currentUserId={user.id}
+          onClose={closeSlideshow}
         />
       )}
     </div>

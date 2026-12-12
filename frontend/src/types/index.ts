@@ -710,3 +710,46 @@ export interface AgreementResponse {
   total_files: number; // log files in this request's inventory
   next_from: number | null; // the index of the first log file not compared; null once the last was
 }
+
+// ── Slideshows (docs/slideshow.md) ───────────────────────────────────────────
+
+// A camera path's keyframes (docs/slideshow.md, "Camera paths"). t: a fraction of the slide on a
+// photo (0 at its start, 1 at its end), the video's own time in seconds on a video. Ascending in t.
+// x, y: the point of the picture at the centre of the screen, as fractions of its width and height.
+// zoom: 1 shows the whole picture as large as fits, 2 half of it; 1 to 16.
+export interface FlatKeyframe { t: number; x: number; y: number; zoom: number }
+// yaw and pitch in radians, fov in degrees across the viewport's shorter side: as OrientationKeyframe.
+export interface SphereKeyframe { t: number; yaw: number; pitch: number; fov: number }
+export type CameraPath = FlatKeyframe[] | SphereKeyframe[];
+
+// What a slideshow reads of an item. A gallery's MediaItem fits as it is.
+export type SlideshowItem = Pick<
+  MediaItem,
+  "id" | "filename" | "media_type" | "lat" | "lng" | "taken_at" | "owner_id" | "owner_name"
+> & {
+  gps_confidence?: number | null;
+  initial_yaw?: number | null;
+  initial_pitch?: number | null;
+  initial_fov?: number | null;
+  // A 360° video's own keyframes when the host already has them; else the player fetches them.
+  keyframes?: OrientationKeyframe[];
+};
+
+// One appearance of an item in a show. Gallery play sets only `item`; the names of the rest are
+// the columns of docs/slideshow.md, Step 2.
+export interface SlideshowEntry {
+  item: SlideshowItem;
+  duration_s?: number | null;   // photos; null: settings.photo_s
+  clip_start_s?: number | null; // videos; null: from the start
+  clip_end_s?: number | null;   // videos; null: to the end
+  sound?: boolean | null;       // videos; null: settings.video_sound
+  motion?: CameraPath | null;   // null: the default motion
+}
+
+export interface SlideshowSettings {
+  photo_s: number;
+  transition: "cut" | "fade";
+  auto_motion: boolean;
+  video_sound: boolean;
+  trail: boolean; // the corner map's line
+}

@@ -134,3 +134,15 @@
     font-size: max(16px, 1em);
   }
 }
+
+/* The slideshow's "Loading…" comes in with this after a delay
+   (animate-[slideshow-appear_0.2s_0.4s_both]), so a slide that is ready in a moment never
+   flashes it. */
+@keyframes slideshow-appear {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}

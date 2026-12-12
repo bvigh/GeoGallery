@@ -1,9 +1,9 @@
 import { useRef, type ReactNode } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { stubMediaPlayback } from "@/components/viewer/viewerTestUtils";
-import { useVideoKeys } from "@/lib/videoKeys";
+import { listenVideoKeys, useVideoKeys } from "@/lib/videoKeys";
 
 function Player({
   enabled,
@@ -230,5 +230,198 @@ describe("useVideoKeys", () => {
       fireEvent.pause(video());
       expect(document.activeElement).toBe(next);
     });
+  });
+});
+
+// Firefox clicks a focused button on the Space keyup unless that keyup is cancelled, whatever
+// happened to the keydown. jsdom clicks nothing on a key, so these look at the keyup itself.
+describe("listenVideoKeys", () => {
+  let togglePlayback: Mock<() => void>;
+  let toggleMute: Mock<() => void>;
+  // What the listener is given: null while there is no video on screen.
+  let actions: { togglePlayback: () => void; toggleMute: () => void } | null;
+  let stop: () => void;
+
+  beforeEach(() => {
+    togglePlayback = vi.fn();
+    toggleMute = vi.fn();
+    actions = { togglePlayback, toggleMute };
+    stop = listenVideoKeys(() => actions);
+  });
+
+  afterEach(() => {
+    stop();
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  // A key event as a browser sends it, to the element with the focus (window with none).
+  function send(type: "keydown" | "keyup", init: KeyboardEventInit, target: EventTarget = window): KeyboardEvent {
+    const e = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(e);
+    return e;
+  }
+
+  it("prevents the default of the Space keyup after a keydown it handled", () => {
+    render(<button>Pause</button>);
+    const button = screen.getByRole("button", { name: "Pause" });
+    // Whether the keyup was already cancelled when it got to the button, where a browser clicks.
+    const cancelledAtButton: boolean[] = [];
+    button.addEventListener("keyup", (e) => cancelledAtButton.push(e.defaultPrevented));
+
+    expect(send("keydown", SPACE, button).defaultPrevented).toBe(true);
+    expect(send("keyup", SPACE, button).defaultPrevented).toBe(true);
+    expect(cancelledAtButton).toEqual([true]);
+    expect(togglePlayback).toHaveBeenCalledOnce();
+
+    // With the focus nowhere, too.
+    expect(send("keydown", SPACE).defaultPrevented).toBe(true);
+    expect(send("keyup", SPACE).defaultPrevented).toBe(true);
+    expect(togglePlayback).toHaveBeenCalledTimes(2);
+  });
+
+  describe("a keydown that stays with the page", () => {
+    it("leaves a Space keyup alone when the keydown went to a text field", () => {
+      render(<input aria-label="name" />);
+      const field = screen.getByRole("textbox", { name: "name" });
+      expect(send("keydown", SPACE, field).defaultPrevented).toBe(false);
+      expect(send("keyup", SPACE, field).defaultPrevented).toBe(false);
+      expect(togglePlayback).not.toHaveBeenCalled();
+    });
+
+    it("leaves a Space keyup alone when the keydown went to a dialog", () => {
+      render(
+        <Dialog open>
+          <DialogContent>
+            <DialogTitle>Albums</DialogTitle>
+            <DialogDescription>Pick some</DialogDescription>
+            <button>Add</button>
+          </DialogContent>
+        </Dialog>
+      );
+      const add = screen.getByRole("button", { name: "Add" });
+      expect(send("keydown", SPACE, add).defaultPrevented).toBe(false);
+      expect(send("keyup", SPACE, add).defaultPrevented).toBe(false);
+      // With the focus fallen back to the page behind it, too.
+      expect(send("keydown", SPACE).defaultPrevented).toBe(false);
+      expect(send("keyup", SPACE).defaultPrevented).toBe(false);
+      expect(togglePlayback).not.toHaveBeenCalled();
+    });
+
+    it("leaves a Space keyup alone when the keydown went to no actions", () => {
+      actions = null;
+      expect(send("keydown", SPACE).defaultPrevented).toBe(false);
+      expect(send("keyup", SPACE).defaultPrevented).toBe(false);
+    });
+
+    it("leaves a Space keyup alone when the keydown came with a modifier", () => {
+      expect(send("keydown", { ...SPACE, ctrlKey: true }).defaultPrevented).toBe(false);
+      expect(send("keyup", { ...SPACE, ctrlKey: true }).defaultPrevented).toBe(false);
+      expect(togglePlayback).not.toHaveBeenCalled();
+    });
+
+    it("leaves a Space keyup alone when no keydown came before it", () => {
+      expect(send("keyup", SPACE).defaultPrevented).toBe(false);
+    });
+  });
+
+  it("prevents one keyup per keydown, a held key included", () => {
+    send("keydown", SPACE);
+    expect(send("keyup", SPACE).defaultPrevented).toBe(true);
+    expect(send("keyup", SPACE).defaultPrevented).toBe(false);
+
+    send("keydown", SPACE);
+    expect(send("keydown", { ...SPACE, repeat: true }).defaultPrevented).toBe(true);
+    expect(send("keydown", { ...SPACE, repeat: true }).defaultPrevented).toBe(true);
+    expect(send("keyup", SPACE).defaultPrevented).toBe(true);
+    expect(send("keyup", SPACE).defaultPrevented).toBe(false);
+
+    // One toggle per press, and none from a keyup.
+    expect(togglePlayback).toHaveBeenCalledTimes(2);
+  });
+
+  it("prevents the keyup when only a repeat of the keydown was handled", () => {
+    // The video came on screen while the key was down.
+    actions = null;
+    expect(send("keydown", SPACE).defaultPrevented).toBe(false);
+    actions = { togglePlayback, toggleMute };
+    expect(send("keydown", { ...SPACE, repeat: true }).defaultPrevented).toBe(true);
+    expect(send("keyup", SPACE).defaultPrevented).toBe(true);
+    expect(togglePlayback).not.toHaveBeenCalled();
+  });
+
+  it("still prevents the keyup of a held Space whose later repeats stay with the page", () => {
+    send("keydown", SPACE);
+    // Ctrl pressed while Space is down: the repeats carry it, and the press is still the one taken.
+    expect(send("keydown", { ...SPACE, repeat: true, ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(send("keyup", { ...SPACE, ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(togglePlayback).toHaveBeenCalledOnce();
+  });
+
+  it("forgets a keyup that never came once a new press stays with the page", () => {
+    render(<input type="checkbox" aria-label="pick" />);
+    const checkbox = screen.getByRole("checkbox", { name: "pick" });
+    // The window lost the focus with Space down, so its keyup went elsewhere.
+    send("keydown", SPACE);
+    expect(send("keydown", SPACE, checkbox).defaultPrevented).toBe(false);
+    // A browser ticks the checkbox on this keyup.
+    expect(send("keyup", SPACE, checkbox).defaultPrevented).toBe(false);
+  });
+
+  it("leaves the keyup of M alone", () => {
+    expect(send("keydown", M).defaultPrevented).toBe(true);
+    expect(send("keyup", M).defaultPrevented).toBe(false);
+    expect(toggleMute).toHaveBeenCalledOnce();
+
+    // Pressed and let go while Space is down: Space's own keyup is still the one prevented.
+    send("keydown", SPACE);
+    send("keydown", M);
+    expect(send("keyup", M).defaultPrevented).toBe(false);
+    expect(send("keyup", SPACE).defaultPrevented).toBe(true);
+  });
+
+  it("removes both listeners on cleanup", () => {
+    // A keydown is handled, so its keyup would be prevented by a listener left behind.
+    send("keydown", SPACE);
+    stop();
+    expect(send("keyup", SPACE).defaultPrevented).toBe(false);
+    expect(send("keydown", SPACE).defaultPrevented).toBe(false);
+    expect(send("keydown", M).defaultPrevented).toBe(false);
+    expect(togglePlayback).toHaveBeenCalledOnce();
+    expect(toggleMute).not.toHaveBeenCalled();
+  });
+});
+
+describe("useVideoKeys and the Space keyup", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("prevents the keyup of a Space that toggled the video, with the focus on a button", () => {
+    const { play } = stubMediaPlayback();
+    render(
+      <Player>
+        <button>Next</button>
+      </Player>
+    );
+    const next = screen.getByRole("button", { name: "Next" });
+    // fireEvent returns false when the event was cancelled.
+    expect(fireEvent.keyDown(next, SPACE)).toBe(false);
+    expect(fireEvent.keyUp(next, SPACE)).toBe(false);
+    expect(fireEvent.keyUp(next, SPACE)).toBe(true);
+    expect(play).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the keyup alone without a video, and once unmounted", () => {
+    stubMediaPlayback();
+    const { rerender, unmount } = render(<Player showVideo={false} />);
+    expect(fireEvent.keyDown(document.body, SPACE)).toBe(true);
+    expect(fireEvent.keyUp(document.body, SPACE)).toBe(true);
+
+    rerender(<Player />);
+    expect(fireEvent.keyDown(document.body, SPACE)).toBe(false);
+    unmount();
+    expect(fireEvent.keyUp(document.body, SPACE)).toBe(true);
   });
 });

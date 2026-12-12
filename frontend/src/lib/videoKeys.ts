@@ -2,7 +2,8 @@ import { useEffect, useRef, type RefObject, type SyntheticEvent } from "react";
 import { keyBelongsToDialog } from "@/lib/dialogKeys";
 
 // Space and M in the full-size video players: the gallery, the Map page's view, the Game round, a
-// challenge round's item full size and Video360.
+// challenge round's item full size and Video360. The slideshow takes them the same way, for the
+// show's own pause and mute.
 
 export interface VideoKeyActions {
   togglePlayback: () => void;
@@ -23,22 +24,54 @@ function isTyping(target: EventTarget | null): boolean {
 // A capture listener that also stops the event: with focus on a <video controls>, Chromium's own
 // controls toggle on Space even after a bubble listener on window called preventDefault, so the
 // two toggles cancelled out.
+//
+// The keyup of a Space taken here is cancelled too: Firefox clicks a focused button on the Space
+// keyup even though the keydown was cancelled, which would toggle a second time (the player's own
+// play button) or press whatever button has the focus.
 export function listenVideoKeys(getActions: () => VideoKeyActions | null): () => void {
+  // A Space keydown was taken, and its keyup is still to come.
+  let spaceTaken = false;
+
+  // The actions for a key that is the player's, null for one that stays with the page.
+  function actionsFor(e: KeyboardEvent): VideoKeyActions | null {
+    if (e.ctrlKey || e.metaKey || e.altKey) return null;
+    if (isTyping(e.target) || keyBelongsToDialog(e)) return null;
+    return getActions();
+  }
+
   function onKey(e: KeyboardEvent) {
     const space = e.code === "Space";
-    if ((!space && e.key !== "m" && e.key !== "M") || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (isTyping(e.target) || keyBelongsToDialog(e)) return;
-    const actions = getActions();
-    if (!actions) return;
+    if (!space && e.key !== "m" && e.key !== "M") return;
+    const actions = actionsFor(e);
+    if (!actions) {
+      // A new press that stays with the page: its keyup is the page's as well. Without this, a
+      // keyup that never came (the window lost the focus with the key down) would cost a later
+      // press, on a checkbox or a dialog's button, its keyup.
+      if (space && !e.repeat) spaceTaken = false;
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
+    if (space) spaceTaken = true;
     // A held key repeats, and each repeat would toggle again.
     if (e.repeat) return;
     if (space) actions.togglePlayback();
     else actions.toggleMute();
   }
+
+  // Only cancelled, never stopped: nothing acts on a keyup but the browser's own click.
+  function onKeyUp(e: KeyboardEvent) {
+    if (e.code !== "Space" || !spaceTaken) return;
+    spaceTaken = false;
+    e.preventDefault();
+  }
+
   window.addEventListener("keydown", onKey, true);
-  return () => window.removeEventListener("keydown", onKey, true);
+  window.addEventListener("keyup", onKeyUp, true);
+  return () => {
+    window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("keyup", onKeyUp, true);
+  };
 }
 
 // The keys for a <video controls>, while one is mounted and `enabled` holds. Spread the returned
