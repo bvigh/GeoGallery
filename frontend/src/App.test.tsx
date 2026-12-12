@@ -29,8 +29,41 @@ vi.mock("@/pages/MapPage", async () => {
     },
   };
 });
+vi.mock("@/pages/LibraryPage", () => ({ LibraryPage: () => <div data-testid="library-page" /> }));
 vi.mock("@/pages/TripsPage", () => ({ TripsPage: () => null }));
-vi.mock("@/pages/AlbumsPage", () => ({ AlbumsPage: () => <div data-testid="albums-page" /> }));
+// As the real page, it opens the album's grid and the gallery over it that the URL names, when it
+// mounts, each a view with a URL of its own.
+vi.mock("@/pages/AlbumsPage", async () => {
+  const { useState } = await import("react");
+  const { useCloseOnBack } = await import("@/lib/history");
+  const { currentRoute, galleryRoute, routeUrl } = await import("@/lib/routes");
+  function View({ name, url, onClose }: { name: string; url: string; onClose: () => void }) {
+    useCloseOnBack(onClose, true, url);
+    return <div data-testid={name} />;
+  }
+  return {
+    AlbumsPage: () => {
+      const [route] = useState(currentRoute);
+      const [grid, setGrid] = useState(route.collectionId !== null);
+      const [gallery, setGallery] = useState(route.itemId !== null);
+      return (
+        <div data-testid="albums-page">
+          {grid && (
+            <View
+              name="album-grid"
+              url={routeUrl(galleryRoute("albums", route.collectionId))}
+              onClose={() => {
+                setGrid(false);
+                setGallery(false);
+              }}
+            />
+          )}
+          {grid && gallery && <View name="album-gallery" url={routeUrl(route)} onClose={() => setGallery(false)} />}
+        </div>
+      );
+    },
+  };
+});
 vi.mock("@/pages/GamePage", () => ({
   GamePage: () => {
     if (crash.game) throw new Error("game crashed");
@@ -106,22 +139,25 @@ describe("App tabs", () => {
     mockApi.me.mockResolvedValue({ id: "u1", email: "a@b.c", display_name: "Alice", role: "user" });
   });
 
-  it("shows the Albums tab after Trips and opens the Albums page", async () => {
+  it("shows the Library tab after Map and the Albums tab after Trips, and opens their pages", async () => {
     render(<App />);
     const nav = await screen.findByRole("navigation");
     const labels = within(nav).getAllByRole("button").map((b) => b.textContent);
-    expect(labels).toEqual(["Map", "Trips", "Albums", "Game", "Upload", "Settings"]);
+    expect(labels).toEqual(["Map", "Library", "Trips", "Albums", "Game", "Upload", "Settings"]);
     expect(screen.queryByTestId("albums-page")).not.toBeInTheDocument();
 
     await userEvent.click(within(nav).getByRole("button", { name: "Albums" }));
     expect(screen.getByTestId("albums-page")).toBeInTheDocument();
+    await userEvent.click(within(nav).getByRole("button", { name: "Library" }));
+    expect(screen.getByTestId("library-page")).toBeInTheDocument();
+    expect(screen.queryByTestId("albums-page")).not.toBeInTheDocument();
   });
 
   // Below lg the labels are visually hidden, so each tab keeps its label as its name and tooltip.
   it("keeps every tab reachable by name, with a tooltip and a decorative icon", async () => {
     render(<App />);
     const nav = await screen.findByRole("navigation");
-    for (const name of ["Map", "Trips", "Albums", "Game", "Upload", "Settings"]) {
+    for (const name of ["Map", "Library", "Trips", "Albums", "Game", "Upload", "Settings"]) {
       const tab = within(nav).getByRole("button", { name });
       expect(tab).toHaveAttribute("title", name);
       expect(within(tab).getByText(name)).toHaveClass("sr-only", "lg:not-sr-only");
@@ -186,7 +222,8 @@ describe("App header", () => {
     expect(name.parentElement).toHaveClass("ml-auto", "min-w-0");
   });
 
-  // Seven 44px tabs plus Logout need ~384px; at 40px an admin's tabs fit a 360px phone.
+  // Seven 44px tabs plus Logout need ~384px; at 40px a user's seven fit a 360px phone. An admin's
+  // eight do not, and the strip scrolls sideways (below).
   it("narrows the touch tabs below sm only, and never Logout", async () => {
     mockApi.me.mockResolvedValue({ id: "u1", email: "a@b.c", display_name: "Alice", role: "admin" });
     render(<App />);
@@ -230,6 +267,7 @@ describe("App URL", () => {
 
   it.each([
     ["/", "Map"],
+    ["/library", "Library"],
     ["/trips", "Trips"],
     ["/albums", "Albums"],
     ["/game", "Game"],
@@ -252,6 +290,8 @@ describe("App URL", () => {
     ["an upper-case ID and other parameters", `/albums/${ALBUM.toUpperCase()}?x=1&item=${ITEM}`, `/albums/${ALBUM}?item=${ITEM}`, "Albums"],
     ["a challenge link", `/game/${ALBUM.toUpperCase()}?item=${ITEM}`, `/game/${ALBUM}`, "Game"],
     ["a malformed challenge ID", "/game/not-an-id", "/game", "Game"],
+    ["a Library item in upper case", `/library/x?item=${ITEM.toUpperCase()}`, `/library?item=${ITEM}`, "Library"],
+    ["a malformed Library item", "/library?item=nope", "/library", "Library"],
   ])("opens %s as its canonical URL", async (_name, path, canonical, tab) => {
     window.history.replaceState(null, "", path);
     render(<App />);
@@ -274,35 +314,76 @@ describe("App URL", () => {
     const nav = await screen.findByRole("navigation");
     const length = window.history.length;
 
+    await userEvent.click(within(nav).getByRole("button", { name: "Library" }));
+    expect(url()).toBe("/library");
     await userEvent.click(within(nav).getByRole("button", { name: "Albums" }));
     expect(url()).toBe("/albums");
     await userEvent.click(within(nav).getByRole("button", { name: "Game" }));
     expect(url()).toBe("/game");
-    expect(window.history.length).toBe(length + 2);
+    expect(window.history.length).toBe(length + 3);
     // The tab that is already open adds nothing.
     await userEvent.click(within(nav).getByRole("button", { name: "Game" }));
-    expect(window.history.length).toBe(length + 2);
+    expect(window.history.length).toBe(length + 3);
 
     await back();
     expect(currentTab()).toEqual(["Albums"]);
     expect(screen.getByTestId("albums-page")).toBeInTheDocument();
     await back();
+    expect(currentTab()).toEqual(["Library"]);
+    expect(screen.getByTestId("library-page")).toBeInTheDocument();
+    expect(url()).toBe("/library");
+    await back();
     expect(currentTab()).toEqual(["Map"]);
     expect(url()).toBe("/");
   });
 
-  // The page then opens the gallery on that entry, so back closes it before leaving the tab.
-  it("puts a gallery from a link on an entry of its own above its tab's", async () => {
+  // The page then opens them on those entries, so back closes the gallery to the grid, and the
+  // grid before leaving the tab.
+  it("puts an album's grid and the gallery over it from a link on entries of their own above their tab's", async () => {
     window.history.replaceState(null, "", `/albums/${ALBUM}?item=${ITEM}`);
     render(<App />);
     await screen.findByRole("navigation");
     expect(url()).toBe(`/albums/${ALBUM}?item=${ITEM}`);
+    expect(depth()).toBe(2);
+    expect(screen.getByTestId("album-gallery")).toBeInTheDocument();
+
+    await back();
+    expect(screen.queryByTestId("album-gallery")).not.toBeInTheDocument();
+    expect(screen.getByTestId("album-grid")).toBeInTheDocument();
+    expect(url()).toBe(`/albums/${ALBUM}`);
+    expect(depth()).toBe(1);
+
+    await back();
+    expect(screen.queryByTestId("album-grid")).not.toBeInTheDocument();
+    expect(url()).toBe("/albums");
+    expect(depth()).toBe(0);
+    expect(currentTab()).toEqual(["Albums"]);
+  });
+
+  it("puts an album's grid from its link on an entry of its own above its tab's", async () => {
+    window.history.replaceState(null, "", `/albums/${ALBUM}`);
+    render(<App />);
+    await screen.findByRole("navigation");
+    expect(screen.getByTestId("album-grid")).toBeInTheDocument();
     expect(depth()).toBe(1);
 
     await back();
     expect(url()).toBe("/albums");
     expect(depth()).toBe(0);
     expect(currentTab()).toEqual(["Albums"]);
+  });
+
+  // The Library page then opens its gallery on that entry, over the page.
+  it("puts a Library gallery from a link on an entry of its own above the Library tab's", async () => {
+    window.history.replaceState(null, "", `/library?item=${ITEM}`);
+    render(<App />);
+    await screen.findByRole("navigation");
+    expect(currentTab()).toEqual(["Library"]);
+    expect(url()).toBe(`/library?item=${ITEM}`);
+    expect(depth()).toBe(1);
+    window.history.go(-1);
+    await waitFor(() => expect(url()).toBe("/library"));
+    expect(depth()).toBe(0);
   });
 
   // The Game page then opens the challenge on that entry, as the Albums page opens a gallery.
@@ -320,16 +401,20 @@ describe("App URL", () => {
     expect(currentTab()).toEqual(["Game"]);
   });
 
-  it("keeps the entries a reload finds under a gallery's", async () => {
+  it("keeps the entries a reload finds under a gallery's and its grid's", async () => {
     window.history.replaceState(null, "", "/albums");
-    window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/albums/${ALBUM}?item=${ITEM}`);
+    window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/albums/${ALBUM}`);
+    window.history.pushState({ [BACK_DEPTH_KEY]: 2 }, "", `/albums/${ALBUM}?item=${ITEM}`);
     const length = window.history.length;
     render(<App />);
     await screen.findByRole("navigation");
     expect(window.history.length).toBe(length);
     expect(url()).toBe(`/albums/${ALBUM}?item=${ITEM}`);
-    expect(depth()).toBe(1);
+    expect(depth()).toBe(2);
     await back();
+    expect(url()).toBe(`/albums/${ALBUM}`);
+    await back();
+    expect(url()).toBe("/albums");
   });
 });
 

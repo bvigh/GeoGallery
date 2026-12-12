@@ -7,6 +7,8 @@ import { ShiftTimesDialog } from "@/components/ShiftTimesDialog";
 import { AlbumPickerDialog } from "@/components/albums/AlbumPickerDialog";
 import { useCurrentUser } from "@/components/auth/AuthContext";
 import { ChecksView } from "@/components/checks/ChecksView";
+import { CollectionGridView } from "@/components/grid/CollectionGridView";
+import type { MediaGridHandle } from "@/components/grid/MediaGrid";
 import { useHistoryChange } from "@/lib/history";
 import { LAST_VIEWED_CLASS, useLastViewed, useRevealLastViewed } from "@/lib/lastViewed";
 import { currentRoute } from "@/lib/routes";
@@ -54,7 +56,7 @@ function addErrorMessage(trip: Trip, album: Album, err: unknown): string {
 const TRIP_GONE =
   "That trip is not available. Trips you have not edited get new links after each upload or time change.";
 const TRIP_REGROUPED =
-  "The time change regrouped that trip, so its gallery closed. Its items are in the trips listed here.";
+  "The time change regrouped that trip, so it closed. Its items are in the trips listed here.";
 const SHIFT_LOAD_FAILED = "Could not load the trip's items. Close this and try again.";
 const SHIFT_OUTCOME_RELOADED =
   "The server did not answer a shift in time, and it may have been saved. The trips are loaded again: check the items' times before shifting again.";
@@ -67,19 +69,25 @@ interface ShiftLoad {
   error: string | null;
 }
 
-// The open gallery. Opened from the URL, its trip is known only once the list has loaded, and
-// itemId is the item to open on.
-interface Gallery {
+// The open trip's grid. Opened from the URL, its trip is known only once the list has loaded.
+interface Grid {
   id: string;
   trip: Trip | null;
-  itemId: string | null;
+}
+
+// The gallery open over the grid, and the item it opened on (a cell, or the URL's item).
+interface Gallery {
+  itemId: string;
+}
+
+function gridFromUrl(): Grid | null {
+  const route = currentRoute();
+  return route.tab === "trips" && route.collectionId !== null ? { id: route.collectionId, trip: null } : null;
 }
 
 function galleryFromUrl(): Gallery | null {
   const route = currentRoute();
-  return route.tab === "trips" && route.collectionId !== null
-    ? { id: route.collectionId, trip: null, itemId: route.itemId }
-    : null;
+  return route.tab === "trips" && route.collectionId !== null && route.itemId !== null ? { itemId: route.itemId } : null;
 }
 
 export function TripsPage() {
@@ -87,6 +95,7 @@ export function TripsPage() {
   const [trips, setTrips] = useState<Trip[]>([]);
   const [tripsLoaded, setTripsLoaded] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
+  const [grid, setGrid] = useState<Grid | null>(gridFromUrl);
   const [gallery, setGallery] = useState<Gallery | null>(galleryFromUrl);
   const [editName, setEditName] = useState("");
   const [editStartDate, setEditStartDate] = useState("");
@@ -100,10 +109,16 @@ export function TripsPage() {
   const nextNoticeId = useRef(0);
   const [lastViewed, rememberViewed] = useLastViewed(me.id, "trips");
   const lastViewedCard = useRef<HTMLElement>(null);
-  useRevealLastViewed(lastViewedCard, tripsLoaded && gallery === null);
-  // The open gallery as last rendered, for a time change's follow-up, which answers later.
+  useRevealLastViewed(lastViewedCard, tripsLoaded && grid === null);
+  // The open grid and gallery as last rendered, for a time change's follow-up, which answers later,
+  // and for back and forward, which report before the views they closed have rendered.
+  const gridRef = useRef(grid);
+  gridRef.current = grid;
   const galleryRef = useRef(gallery);
   galleryRef.current = gallery;
+  const gridHandle = useRef<MediaGridHandle>(null);
+  // The grid's trip as the list has it now (its name and count follow a reload).
+  const gridTrip = grid ? (trips.find((t) => t.id === grid.id) ?? grid.trip) : null;
 
   useEffect(() => {
     api
@@ -152,34 +167,38 @@ export function TripsPage() {
     return id;
   }, []);
 
-  // A gallery from the URL gets its trip's name, or closes when the trip is not the caller's (any
-  // more): an upload regroups every trip nobody edited, under new IDs.
+  // A grid from the URL gets its trip's name, or closes, with the gallery over it, when the trip is
+  // not the caller's (any more): an upload regroups every trip nobody edited, under new IDs.
   useEffect(() => {
-    if (!tripsLoaded || gallery === null || gallery.trip !== null) return;
-    const trip = trips.find((t) => t.id === gallery.id);
+    if (!tripsLoaded || grid === null || grid.trip !== null) return;
+    const trip = trips.find((t) => t.id === grid.id);
     if (trip) {
-      setGallery({ ...gallery, trip });
+      setGrid({ ...grid, trip });
       return;
     }
+    setGrid(null);
     setGallery(null);
     notify("error", TRIP_GONE);
-  }, [tripsLoaded, trips, gallery, notify]);
+  }, [tripsLoaded, trips, grid, notify]);
 
-  // Back or forward onto a gallery's entry while none is open (forward after back): open it again
-  // on the URL's item. It takes that entry over, as this runs before history is brought in line.
-  // A gallery already open stays: back from a view over it (the evidence view) can land on an
-  // entry still showing the trip it showed before a time change moved it to another, until the
-  // history module writes the gallery's URL there again.
+  // Back or forward onto the entry of a grid, or of the gallery over it, while they are closed
+  // (forward after back): open them again, the gallery on the URL's item. They take those entries
+  // over, as this runs before history is brought in line. Views already open stay: back from a view
+  // over the gallery (the evidence view) can land on an entry still showing the trip it showed
+  // before a time change moved them to another, until the history module writes their URL there.
   useHistoryChange(() => {
-    if (galleryRef.current !== null) return;
-    const next = galleryFromUrl();
-    if (next === null) return;
-    const trip = trips.find((t) => t.id === next.id) ?? null;
-    if (tripsLoaded && trip === null) {
-      notify("error", TRIP_GONE);
-      return;
+    const route = currentRoute();
+    if (route.tab !== "trips" || route.collectionId === null) return;
+    const { collectionId, itemId } = route;
+    if (gridRef.current === null) {
+      const trip = trips.find((t) => t.id === collectionId) ?? null;
+      if (tripsLoaded && trip === null) {
+        notify("error", TRIP_GONE);
+        return;
+      }
+      setGrid((open) => open ?? { id: collectionId, trip });
     }
-    setGallery((open) => open ?? { ...next, trip });
+    if (itemId !== null && galleryRef.current === null) setGallery((open) => open ?? { itemId });
   });
 
   const deleteTrip = async (id: string) => {
@@ -224,26 +243,42 @@ export function TripsPage() {
   };
 
   // A time change in the gallery ran trip detection, which gives every trip nobody edited a new
-  // ID. A trip still listed (a named one keeps its ID and its media) keeps its gallery; one that is
-  // gone moves the gallery to the trip the change put the item in, on the same entry and item, or
-  // closes it and says why.
+  // ID. A trip still listed (a named one keeps its ID and its media) keeps its grid and gallery,
+  // the grid's order following the new times; one that is gone moves both to the trip the change
+  // put the item in, on the same entries and item, or closes both and says why.
   const followTimeChange = async (from: string, hint: TimesChangedHint) => {
     const fresh = await reloadTrips();
-    const open = galleryRef.current;
+    const open = gridRef.current;
     // Closed, or showing another trip, by now.
     if (fresh === null || open === null || open.id !== from) return;
     const still = fresh.find((t) => t.id === from);
     if (still) {
-      setGallery({ ...open, trip: still });
+      setGrid({ ...open, trip: still });
+      gridHandle.current?.reload();
       return;
     }
     const next = hint.tripId === null ? undefined : fresh.find((t) => t.id === hint.tripId);
     if (next) {
-      setGallery({ id: next.id, trip: next, itemId: hint.itemId });
+      setGrid({ id: next.id, trip: next });
       return;
     }
+    setGrid(null);
     setGallery(null);
     notify("error", TRIP_REGROUPED);
+  };
+
+  // The trip is the one marked on the list.
+  const closeGrid = useCallback(() => {
+    const open = gridRef.current;
+    if (open) rememberViewed(open.id);
+    setGrid(null);
+    setGallery(null);
+  }, [rememberViewed]);
+
+  // Back on the grid where it was, on the item the gallery was on.
+  const closeGallery = (lastItemId: string | null) => {
+    setGallery(null);
+    if (lastItemId !== null) gridHandle.current?.focusItem(lastItemId);
   };
 
   const saveUpdate = (id: string) => {
@@ -296,7 +331,7 @@ export function TripsPage() {
             className={`rounded-lg border bg-card p-4 shadow-sm cursor-pointer hover:bg-accent transition-colors ${
               trip.id === lastViewed ? LAST_VIEWED_CLASS : ""
             }`}
-            onClick={() => editing !== trip.id && setGallery({ id: trip.id, trip, itemId: null })}
+            onClick={() => editing !== trip.id && setGrid({ id: trip.id, trip })}
           >
             {editing === trip.id ? (
               <div className="flex flex-col gap-2">
@@ -401,7 +436,7 @@ export function TripsPage() {
         ))}
       </div>
       {/* Outside the cards: React events bubble out of the dialog's portal into its parent,
-          and a card click opens the gallery. */}
+          and a card click opens the trip. */}
       <AlbumPickerDialog
         open={pickerTrip !== null}
         onOpenChange={(open) => !open && setPickerTrip(null)}
@@ -446,22 +481,35 @@ export function TripsPage() {
           ))}
         </div>
       )}
-      {gallery && (
+      {/* The grid, then the gallery over it: siblings in this order, so that a link to the gallery
+          opens both and each takes its own history entry (history.ts restores them in order). */}
+      {grid && (
+        <CollectionGridView
+          ref={gridHandle}
+          tab="trips"
+          collectionId={grid.id}
+          title={gridTrip?.name ?? ""}
+          count={gridTrip?.media_count ?? null}
+          params={{ trip_id: grid.id }}
+          covered={gallery !== null}
+          onOpen={(item) => setGallery({ itemId: item.id })}
+          onClose={closeGrid}
+        />
+      )}
+      {grid && gallery && (
         <MediaGalleryOverlay
-          title={gallery.trip?.name ?? ""}
-          params={{ trip_id: gallery.id }}
-          route={{ tab: "trips", collectionId: gallery.id }}
+          title={gridTrip?.name ?? ""}
+          params={{ trip_id: grid.id }}
+          route={{ tab: "trips", collectionId: grid.id }}
           initialItemId={gallery.itemId}
-          onClose={() => {
-            rememberViewed(gallery.id);
-            setGallery(null);
-          }}
+          onClose={closeGallery}
           onMediaDeleted={() => void reloadTrips()}
-          onTimesChanged={(hint) => void followTimeChange(gallery.id, hint)}
+          onItemDropped={() => gridHandle.current?.reload()}
+          onTimesChanged={(hint) => void followTimeChange(grid.id, hint)}
         />
       )}
       {/* A time changed there ran trip detection, which gives trips nobody edited new IDs: the
-          cards would open galleries of trips that are gone. */}
+          cards would open trips that are gone. */}
       {checksOpen && (
         <ChecksView
           onClose={() => {

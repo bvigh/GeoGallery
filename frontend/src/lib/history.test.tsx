@@ -1,4 +1,4 @@
-import { StrictMode, useState } from "react";
+import { StrictMode, useRef, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -450,7 +450,7 @@ describe("view URLs", () => {
 
   it("opens a view from a link on an entry above its page's, which back returns to", async () => {
     window.history.replaceState({ page: "app" }, "", `${T1}?item=a`);
-    startHistory(`${T1}?item=a`, "/trips");
+    startHistory([`${T1}?item=a`], "/trips");
     expect(state()).toEqual({ page: "app", [BACK_DEPTH_KEY]: 1 });
     const push = vi.spyOn(window.history, "pushState");
     const onClose = vi.fn();
@@ -467,7 +467,7 @@ describe("view URLs", () => {
   it("writes the canonical URL and adds no entry for a page", () => {
     window.history.replaceState({ page: "app" }, "", "/trips/");
     const length = window.history.length;
-    startHistory("/trips", "/trips");
+    startHistory([], "/trips");
     expect(url()).toBe("/trips");
     expect(window.history.length).toBe(length);
   });
@@ -481,7 +481,7 @@ describe("view URLs", () => {
       // A gallery with the evidence view over it, reloaded.
       window.history.pushState({ page: "app", [BACK_DEPTH_KEY]: 1 }, "", `${T1}?item=a`);
       window.history.pushState({ page: "app", [BACK_DEPTH_KEY]: 2 }, "", `${T1}?item=b`);
-      startHistory(`${T1}?item=b`, "/trips");
+      startHistory([`${T1}?item=b`], "/trips");
       const push = vi.spyOn(window.history, "pushState");
       const onClose = vi.fn();
       const { unmount } = render(<View onClose={onClose} url={`${T1}?item=b`} />);
@@ -502,7 +502,7 @@ describe("view URLs", () => {
 
   it("lets only the URL's view take over its entry", async () => {
     window.history.replaceState({ page: "app" }, "", `${T1}?item=a`);
-    startHistory(`${T1}?item=a`, "/trips");
+    startHistory([`${T1}?item=a`], "/trips");
     const other = "/trips/7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
     const { unmount } = render(<View onClose={vi.fn()} url={other} />);
     await settle();
@@ -517,7 +517,7 @@ describe("view URLs", () => {
 
   it("lets no view take over the entry once the user has moved on", async () => {
     window.history.replaceState({ page: "app" }, "", `${T1}?item=a`);
-    startHistory(`${T1}?item=a`, "/trips");
+    startHistory([`${T1}?item=a`], "/trips");
     await navigate(-1);
     // Forward again: no view owns that entry, so it is left again at once, as any closed view's.
     await navigate(1);
@@ -659,3 +659,290 @@ describe("page entries", () => {
   });
 });
 
+
+// A trip's grid and the gallery over it, as TripsPage renders them: siblings, the grid first, each
+// with a URL of its own. A link or a reload opens both; back and forward open them as the URL says.
+const GRID = "/trips/0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11";
+const ON_ITEM = `${GRID}?item=a`;
+
+function GridView({ onClose }: { onClose: () => void }) {
+  useCloseOnBack(onClose, true, GRID);
+  return <div data-testid="grid" />;
+}
+
+function TripPage({
+  grid: initialGrid = false,
+  gallery: initialGallery = false,
+  galleryUrl = ON_ITEM,
+}: {
+  grid?: boolean;
+  gallery?: boolean;
+  galleryUrl?: string;
+}) {
+  const [grid, setGrid] = useState(initialGrid);
+  const [gallery, setGallery] = useState(initialGallery);
+  const [inner, setInner] = useState(false);
+  const gridOpen = useRef(grid);
+  gridOpen.current = grid;
+  const galleryOpen = useRef(gallery);
+  galleryOpen.current = gallery;
+  useHistoryChange(() => {
+    if (url() !== GRID && url() !== galleryUrl) return;
+    if (!gridOpen.current) setGrid(true);
+    if (url() === galleryUrl && !galleryOpen.current) setGallery(true);
+  });
+  return (
+    <>
+      <button onClick={() => setGrid(true)}>open grid</button>
+      <button onClick={() => setGallery(true)}>open gallery</button>
+      <button onClick={() => setInner(true)}>open inner</button>
+      {grid && (
+        <GridView
+          onClose={() => {
+            closed("grid");
+            setGrid(false);
+            setGallery(false);
+          }}
+        />
+      )}
+      {grid && gallery && (
+        <Gallery
+          url={galleryUrl}
+          inner={inner}
+          onClose={() => {
+            closed("gallery");
+            setGallery(false);
+            setInner(false);
+          }}
+          onCloseInner={() => {
+            closed("inner");
+            setInner(false);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+describe("a grid and the gallery over it", () => {
+  const click = async (name: string) => {
+    fireEvent.click(screen.getByRole("button", { name }));
+    await settle();
+  };
+
+  it("opens both from a link, each on an entry of its own, and back closes the gallery, then the grid", async () => {
+    window.history.replaceState({ page: "app" }, "", ON_ITEM);
+    const length = window.history.length;
+    startHistory([GRID, ON_ITEM], "/trips");
+    expect(window.history.length).toBe(length + 2);
+    expect(depth()).toBe(2);
+    const push = vi.spyOn(window.history, "pushState");
+    render(<TripPage grid gallery />);
+    await settle();
+    expect(push).not.toHaveBeenCalled();
+    expect(depth()).toBe(2);
+    expect(url()).toBe(ON_ITEM);
+
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["gallery"]]);
+    expect(screen.getByTestId("grid")).toBeInTheDocument();
+    expect(depth()).toBe(1);
+    expect(url()).toBe(GRID);
+    expect(window.history.state).toEqual({ page: "app", [BACK_DEPTH_KEY]: 1 });
+
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["gallery"], ["grid"]]);
+    expect(screen.queryByTestId("grid")).not.toBeInTheDocument();
+    expect(url()).toBe("/trips");
+  });
+
+  it("opens a grid alone from its link on one entry", async () => {
+    window.history.replaceState({ page: "app" }, "", GRID);
+    startHistory([GRID], "/trips");
+    expect(depth()).toBe(1);
+    const push = vi.spyOn(window.history, "pushState");
+    render(<TripPage grid />);
+    await settle();
+    expect(push).not.toHaveBeenCalled();
+    expect(depth()).toBe(1);
+    expect(url()).toBe(GRID);
+
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["grid"]]);
+    expect(url()).toBe("/trips");
+  });
+
+  it("after a reload, takes over both entries and the one of a view that was over the gallery", async () => {
+    // The grid, the gallery and the evidence view over it (no URL of its own), then a reload.
+    window.history.pushState({ page: "app", [BACK_DEPTH_KEY]: 1 }, "", GRID);
+    window.history.pushState({ page: "app", [BACK_DEPTH_KEY]: 2 }, "", ON_ITEM);
+    window.history.pushState({ page: "app", [BACK_DEPTH_KEY]: 3 }, "", ON_ITEM);
+    const length = window.history.length;
+    startHistory([GRID, ON_ITEM], "/trips");
+    const push = vi.spyOn(window.history, "pushState");
+    render(<TripPage grid gallery />);
+    await settle();
+    expect(push).not.toHaveBeenCalled();
+    expect(window.history.length).toBe(length);
+    expect(depth()).toBe(3);
+
+    // Back closes the gallery and leaves the entry the view over it had, landing on the grid's.
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["gallery"]]);
+    expect(screen.getByTestId("grid")).toBeInTheDocument();
+    expect(depth()).toBe(1);
+    expect(url()).toBe(GRID);
+
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["gallery"], ["grid"]]);
+    expect(depth()).toBe(0);
+    expect(url()).toBe("/trips");
+  });
+
+  it("gives a gallery's link reloaded from before trips had grids the grid's entry under it", async () => {
+    window.history.pushState({ page: "app", [BACK_DEPTH_KEY]: 1 }, "", ON_ITEM);
+    const length = window.history.length;
+    startHistory([GRID, ON_ITEM], "/trips");
+    expect(window.history.length).toBe(length + 1);
+    expect(depth()).toBe(2);
+    expect(url()).toBe(ON_ITEM);
+    render(<TripPage grid gallery />);
+    await settle();
+    expect(depth()).toBe(2);
+
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["gallery"]]);
+    expect(url()).toBe(GRID);
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["gallery"], ["grid"]]);
+    expect(url()).toBe("/trips");
+  });
+
+  it("lets the grid take the current entry and write its URL when the gallery does not open", async () => {
+    window.history.replaceState({ page: "app" }, "", ON_ITEM);
+    startHistory([GRID, ON_ITEM], "/trips");
+    const push = vi.spyOn(window.history, "pushState");
+    render(<TripPage grid />);
+    await settle();
+    expect(push).not.toHaveBeenCalled();
+    expect(depth()).toBe(2);
+    await waitFor(() => expect(url()).toBe(GRID));
+
+    // The entry under it is nobody's: back leaves both.
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["grid"]]);
+    expect(depth()).toBe(0);
+    expect(url()).toBe("/trips");
+  });
+
+  it("lets no view take over the entries when the first to open is not the link's", async () => {
+    window.history.replaceState({ page: "app" }, "", ON_ITEM);
+    startHistory([GRID, ON_ITEM], "/trips");
+    const other = "/trips/7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
+    const { unmount } = render(<View onClose={vi.fn()} url={other} />);
+    await settle();
+    expect(depth()).toBe(3);
+    expect(url()).toBe(other);
+
+    unmount();
+    await settle();
+    expect(depth()).toBe(2);
+    await navigate(-2);
+  });
+
+  it("opens both from a link in StrictMode, one entry each", async () => {
+    window.history.replaceState({ page: "app" }, "", ON_ITEM);
+    startHistory([GRID, ON_ITEM], "/trips");
+    const push = vi.spyOn(window.history, "pushState");
+    render(
+      <StrictMode>
+        <TripPage grid gallery />
+      </StrictMode>,
+    );
+    await settle();
+    expect(push).not.toHaveBeenCalled();
+    expect(depth()).toBe(2);
+
+    await navigate(-1);
+    expect(url()).toBe(GRID);
+    await navigate(-1);
+    expect(url()).toBe("/trips");
+  });
+
+  it("opens them one at a time from the page, each on an entry pushed for it", async () => {
+    render(<TripPage />);
+    await click("open grid");
+    expect(depth()).toBe(1);
+    expect(url()).toBe(GRID);
+    await click("open gallery");
+    expect(depth()).toBe(2);
+    expect(url()).toBe(ON_ITEM);
+
+    await navigate(-1);
+    expect(url()).toBe(GRID);
+    await navigate(-1);
+    expect(url()).toBe("/trips");
+    expect(closed.mock.calls).toEqual([["gallery"], ["grid"]]);
+  });
+
+  it("opens the gallery again over the open grid when forward lands on its entry", async () => {
+    render(<TripPage />);
+    await click("open grid");
+    await click("open gallery");
+    await navigate(-1);
+    expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+
+    const push = vi.spyOn(window.history, "pushState");
+    const go = vi.spyOn(window.history, "go");
+    await navigate(1);
+    expect(screen.getByTestId("gallery")).toBeInTheDocument();
+    expect(depth()).toBe(2);
+    expect(url()).toBe(ON_ITEM);
+    expect(go.mock.calls).toEqual([[1]]);
+    expect(push).not.toHaveBeenCalled();
+
+    await navigate(-2);
+    expect(url()).toBe("/trips");
+  });
+
+  it("opens both again, on their own entries, when forward from the page lands on the gallery's", async () => {
+    render(<TripPage />);
+    await click("open grid");
+    await click("open gallery");
+    await navigate(-2);
+    expect(closed.mock.calls).toEqual([["gallery"], ["grid"]]);
+    expect(url()).toBe("/trips");
+
+    const push = vi.spyOn(window.history, "pushState");
+    const go = vi.spyOn(window.history, "go");
+    await navigate(2);
+    expect(screen.getByTestId("grid")).toBeInTheDocument();
+    expect(screen.getByTestId("gallery")).toBeInTheDocument();
+    expect(depth()).toBe(2);
+    expect(go.mock.calls).toEqual([[2]]);
+    expect(push).not.toHaveBeenCalled();
+
+    await navigate(-1);
+    expect(url()).toBe(GRID);
+    expect(screen.getByTestId("grid")).toBeInTheDocument();
+    await navigate(-1);
+    expect(url()).toBe("/trips");
+  });
+
+  it("keeps the grid's URL on its entry and the gallery's on the view over the gallery", async () => {
+    render(<TripPage />);
+    await click("open grid");
+    await click("open gallery");
+    await click("open inner");
+    expect(depth()).toBe(3);
+    expect(url()).toBe(ON_ITEM);
+
+    await navigate(-1);
+    expect(closed.mock.calls).toEqual([["inner"]]);
+    expect(url()).toBe(ON_ITEM);
+    await navigate(-1);
+    expect(url()).toBe(GRID);
+    await navigate(-1);
+    expect(url()).toBe("/trips");
+  });
+});

@@ -112,7 +112,8 @@ jobs:
       - name: Install Chromium
         working-directory: frontend
         run: npx playwright install --with-deps chromium
-      # The backend makes an upload's tile and preview with them.
+      # The backend makes an upload's tile and preview with them; upload.e2e.ts waits for the tile in
+      # the Library grid.
       - name: Install ffmpeg and libvips
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libvips-tools libheif-plugin-libde265
       # Compose, not job services: Keycloak needs a command, and e2e-reset-db.sh uses `docker compose exec db`.

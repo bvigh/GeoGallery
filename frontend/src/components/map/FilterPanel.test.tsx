@@ -66,6 +66,27 @@ describe("FilterPanel", () => {
     expect(screen.getByLabelText("From date")).toBeInTheDocument();
   });
 
+  it("sits in the map's corner, the panel reaching down to the map's bottom", async () => {
+    renderPanel();
+    const toggle = screen.getByRole("button", { name: /filters/i });
+    expect(toggle.parentElement).toHaveClass("absolute", "left-4", "top-4", "bottom-4", "z-[900]");
+    await openPanel();
+    expect(screen.getByLabelText("From date").closest(".rounded-lg.border")).not.toHaveClass("absolute");
+  });
+
+  // The Library's header: the toggle in the flow, the panel over the grid below it.
+  it("drops the panel down from a toggle in the flow when placed inline", async () => {
+    render(
+      <FilterPanel trips={sampleTrips} albums={sampleAlbums} filters={emptyFilters} onChange={vi.fn()} activeCount={0} placement="inline" />
+    );
+    const toggle = screen.getByRole("button", { name: /filters/i });
+    expect(toggle.parentElement).toHaveClass("relative", "z-[900]");
+    expect(toggle.parentElement).not.toHaveClass("absolute");
+    await openPanel();
+    const panel = screen.getByLabelText("From date").closest(".rounded-lg.border");
+    expect(panel).toHaveClass("absolute", "left-0", "top-full", "max-h-[calc(100vh-9rem)]");
+  });
+
   it("clicking toggle again closes panel", async () => {
     renderPanel();
     const btn = screen.getByRole("button", { name: /filters/i });

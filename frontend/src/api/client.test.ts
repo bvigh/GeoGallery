@@ -217,6 +217,86 @@ describe("api client", () => {
     });
   });
 
+  describe("listMediaPage()", () => {
+    function page(items: unknown[] | null, next?: string) {
+      return { ...response(200, items), headers: new Headers(next ? { "X-Next-Cursor": next } : {}) };
+    }
+    const tile = { url: "https://s3.example/tiles/m1.webp", width: 640, height: 480 };
+
+    it("asks for one page of the filters with tiles, and names the next page's cursor", async () => {
+      fetchMock.mockResolvedValueOnce(page([{ id: "m1", tile, duration_sec: null }], "c2"));
+      const signal = new AbortController().signal;
+
+      const got = await api.listMediaPage(
+        { trip_id: ["t1", "t2"], owner: "mine" },
+        { limit: 200, include: "tile", signal }
+      );
+
+      expect(got).toEqual({ items: [{ id: "m1", tile, duration_sec: null }], nextCursor: "c2" });
+      expect(fetchMock).toHaveBeenCalledWith("/api/media?trip_id=t1&trip_id=t2&owner=mine&limit=200&include=tile", {
+        signal,
+      });
+    });
+
+    it("asks for the page after a cursor, as it came, and names none after the last", async () => {
+      fetchMock.mockResolvedValueOnce(page([{ id: "m2" }]));
+      const got = await api.listMediaPage({ album_id: "a1" }, { cursor: "MjAy_-", limit: 200, include: "tile" });
+      expect(got.nextCursor).toBeNull();
+      expect(fetchMock.mock.calls[0][0]).toBe("/api/media?album_id=a1&limit=200&include=tile&cursor=MjAy_-");
+    });
+
+    it("asks without tiles when not told to, and takes a null body as no items", async () => {
+      fetchMock.mockResolvedValueOnce(page(null));
+      await expect(api.listMediaPage({}, { limit: 50 })).resolves.toEqual({ items: [], nextCursor: null });
+      expect(fetchMock.mock.calls[0][0]).toBe("/api/media?limit=50");
+    });
+
+    it("rejects with the status of a failed page, and redirects to login on 401", async () => {
+      fetchMock.mockResolvedValueOnce(response(400));
+      await expect(api.listMediaPage({}, { limit: 600, include: "tile" })).rejects.toMatchObject({
+        status: 400,
+        message: "GET /media failed: 400",
+      });
+      expect(assign).not.toHaveBeenCalled();
+
+      fetchMock.mockResolvedValueOnce(response(401));
+      await expect(api.listMediaPage({}, { limit: 200 })).rejects.toBeInstanceOf(ApiError);
+      expect(assign).toHaveBeenCalledWith("/api/auth/login?return_to=" + encodeURIComponent("/trips?x=1"));
+    });
+
+    it("rejects when aborted", async () => {
+      const list = new AbortController();
+      fetchMock.mockImplementationOnce((_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) =>
+          init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))
+        )
+      );
+      const got = api.listMediaPage({}, { limit: 200, signal: list.signal });
+      list.abort();
+      await expect(got).rejects.toMatchObject({ name: "AbortError" });
+    });
+  });
+
+  describe("getMediaUrls()", () => {
+    it("gives the original's URL and the preview's", async () => {
+      fetchMock.mockResolvedValueOnce(response(200, { url: "https://s3.example/o", preview_url: "https://s3.example/p" }));
+      await expect(api.getMediaUrls("m1")).resolves.toEqual({ url: "https://s3.example/o", preview_url: "https://s3.example/p" });
+      expect(fetchMock.mock.calls[0][0]).toBe("/api/media/m1/url");
+    });
+
+    it("gives no preview until the server made one, or from a backend without previews", async () => {
+      fetchMock.mockResolvedValueOnce(response(200, { url: "https://s3.example/o", preview_url: null }));
+      await expect(api.getMediaUrls("m1")).resolves.toEqual({ url: "https://s3.example/o", preview_url: null });
+      fetchMock.mockResolvedValueOnce(response(200, { url: "https://s3.example/o" }));
+      await expect(api.getMediaUrls("m1")).resolves.toEqual({ url: "https://s3.example/o", preview_url: null });
+    });
+
+    it("rejects with the status of a refusal", async () => {
+      fetchMock.mockResolvedValueOnce(response(404));
+      await expect(api.getMediaUrls("gone")).rejects.toMatchObject({ status: 404 });
+    });
+  });
+
   describe("albums", () => {
     const sampleAlbum = { id: "a1", name: "Iceland", owner_id: "u1", is_owner: true };
     const noBody = () => ({ status: 204, ok: true, json: async () => { throw new Error("no body"); } });

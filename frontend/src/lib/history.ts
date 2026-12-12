@@ -7,11 +7,12 @@ import { flushSync } from "react-dom";
 // - A view entry per open fullscreen view (useCloseOnBack), stacked on the page entry it opened
 //   from and counted in BACK_DEPTH_KEY. Back closes the innermost view; closing a view any other
 //   way removes its entry again.
-// A view can have a URL (a gallery: its trip or album and current item). Its entry shows it, and
+// A view can have a URL (a trip's grid, a gallery on its current item). Its entry shows it, and
 // whatever entry is current shows the innermost open view's URL, so a reload or a copied link can
-// open that view again (startHistory), and so can forward after back: the page reopens the view
-// named in the entry's URL (onHistoryChange). A view without a URL keeps the URL under it, and
-// forward onto its entry once it has closed leaves that entry again.
+// open that view again, with the views under it that have URLs (startHistory: a gallery over its
+// trip's grid), and so can forward after back: the page reopens the views named in the entry's URL
+// (onHistoryChange). A view without a URL keeps the URL under it, and forward onto its entry once
+// it has closed leaves that entry again.
 
 // The history.state field that counts the fullscreen views stacked on the app's own entry.
 export const BACK_DEPTH_KEY = "ggCloseOnBack";
@@ -28,8 +29,9 @@ let flushQueued = false;
 let listening = false;
 // Called after each popstate, once the views it closed had their onClose.
 const listeners = new Set<() => void>();
-// Set by startHistory: the entry a view from the URL is to take over, and its depth.
-let restoring: { url: string; depth: number } | null = null;
+// Set by startHistory: the URLs of the views the URL opens, outermost first, whose entries they are
+// to take over, and the depth of the current entry, the innermost one's.
+let restoring: { urls: string[]; depth: number } | null = null;
 
 // Browsers cap history calls (Safari throws after 100 in 10 s, Firefox after 200), and an arrow key
 // held down steps through a gallery faster than that. A view's URL is written at most every
@@ -101,19 +103,28 @@ function syncUrl() {
   }
 }
 
-// The view startHistory made room for takes over the current entry, and with it the entries below
-// down to the page entry: those belonged to views that were open before a reload. Only the first
-// view to open may: any other one means the URL's view did not open.
-function takeRestoredEntry(owner: Owner): boolean {
+// The views startHistory made room for take over their entries: the first views to open, in
+// order, as far as their URLs are the chain's (a trip's grid, then the gallery over it). The outer
+// ones take the entries just above the page entry, one each, and the last of them the current
+// entry; the entries between belonged to views that were open before a reload (a view without a
+// URL over the gallery). Only views that open first may: any other one means the URL's views did
+// not open. When only the outer ones opened, the last of them takes the current entry and writes
+// its own URL there.
+function takeRestoredEntries() {
   const wanted = restoring;
   restoring = null;
-  if (wanted === null || entries.length > 0 || owner.url !== wanted.url) return false;
-  const { url, depth } = wanted;
-  if (stateDepth() !== depth || currentUrl() !== url) return false;
+  if (wanted === null || entries.length > 0) return;
+  const { urls, depth } = wanted;
+  if (stateDepth() !== depth || currentUrl() !== urls[urls.length - 1]) return;
+  let matched = 0;
+  while (matched < waiting.length && matched < urls.length && waiting[matched].url === urls[matched]) matched++;
+  if (matched === 0 || matched > depth) return;
   base = 0;
-  for (let i = 1; i < depth; i++) entries.push(null);
-  entries.push(owner);
-  return true;
+  const owners = waiting.splice(0, matched);
+  const innermost = owners.pop()!;
+  entries.push(...owners);
+  while (entries.length < depth - 1) entries.push(null);
+  entries.push(innermost);
 }
 
 function flush() {
@@ -135,8 +146,8 @@ function flush() {
     }
     entries.length = top;
   }
+  if (restoring !== null && waiting.length > 0) takeRestoredEntries();
   for (const owner of waiting.splice(0)) {
-    if (takeRestoredEntry(owner)) continue;
     try {
       pushEntry(base + entries.length + 1, owner);
     } catch {
@@ -201,7 +212,8 @@ function release(owner: Owner) {
 // Closing the view any other way (unmount, enabled false; never history.back() by hand) removes
 // the entry again without closing anything else.
 // Nested views each own an entry, so back closes the innermost. Views that mount in the same
-// commit get entries in effect order (children first), so open nested views one at a time.
+// commit get entries in effect order (children first, siblings in order), so open nested views one
+// at a time, or as siblings: a grid and then the gallery over it, both from a link.
 // url: the view's own URL (routes.ts), shown while it is the innermost view with one; null keeps
 // the URL of what is under the view.
 export function useCloseOnBack(onClose: () => void, enabled = true, url: string | null = null): void {
@@ -244,25 +256,33 @@ export function pushPage(url: string): void {
   }
 }
 
-// Called with the URL the app was loaded with (canonical, from routes.ts) and the URL of its tab
-// alone, before any view opens. A view in the URL gets a view entry above a page entry, as if it
-// had been opened from its page, so back closes it before it leaves the tab; after a reload that
-// entry is already there. The view then takes that entry over when it opens with this URL.
-export function startHistory(url: string, page: string): void {
+// Called with the URLs of the views the app was loaded with (canonical, from routes.ts' viewUrls:
+// outermost first, the last one the URL itself; none for a page alone) and the URL of its tab
+// alone, before any view opens. Each view in the URL gets a view entry, stacked above a page entry
+// as if it had been opened from its page, so back closes the gallery, then the grid under it,
+// before it leaves the tab. After a reload those entries are already there; a reload that finds
+// fewer of them than the URL has views (a gallery's link from before trips opened a grid) makes
+// the current entry the outer views' and adds the missing ones. The views then take those entries
+// over when they open with these URLs, in this order.
+export function startHistory(urls: readonly string[], page: string): void {
   listen();
   restoring = null;
+  const url = urls.length > 0 ? urls[urls.length - 1] : page;
   try {
     if (currentUrl() !== url) window.history.replaceState(window.history.state, "", url);
-    if (url === page) return;
-    if (stateDepth() === 0) {
-      window.history.replaceState(window.history.state, "", page);
-      window.history.pushState({ ...stateFields(), [BACK_DEPTH_KEY]: 1 }, "", url);
+    if (urls.length === 0) return;
+    const depth = stateDepth();
+    if (depth < urls.length) {
+      window.history.replaceState(window.history.state, "", depth === 0 ? page : urls[depth - 1]);
+      for (let level = depth + 1; level <= urls.length; level++) {
+        window.history.pushState({ ...stateFields(), [BACK_DEPTH_KEY]: level }, "", urls[level - 1]);
+      }
     }
   } catch {
-    // Over the browser's cap: the view opens on an entry of its own.
+    // Over the browser's cap: the views open on entries of their own.
     return;
   }
-  restoring = { url, depth: stateDepth() };
+  restoring = { urls: [...urls], depth: stateDepth() };
 }
 
 // Calls listener after every back or forward, once the views it closed had their onClose. Returns
