@@ -86,10 +86,15 @@
         IDs in the session storage of the browser tab. They never leave your browser and are deleted when you close the
         tab.
       </p>
+      <p>
+        Your browser also keeps the small images it shows in grids (tiles, see section 2.3) in its own cache, so that
+        it does not download them again on every visit. They contain no metadata, and you can delete them with your
+        browser's cached files.
+      </p>
       <p>GeoGallery sets no other cookies and stores nothing else in your browser.</p>
       <p class="muted">
-        Legal basis: Art. 6(1)(b) GDPR; for the cookie and the session storage, § 25(2) no. 2 TDDDG (strictly necessary,
-        no consent required).
+        Legal basis: Art. 6(1)(b) GDPR; for the cookie, the session storage and the cached tiles, § 25(2) no. 2 TDDDG
+        (strictly necessary, no consent required).
       </p>
 
       <h3>2.3 Your photos and videos</h3>
@@ -325,8 +330,10 @@
       <h2>7. Security</h2>
       <p>
         All connections are encrypted (HTTPS). Files are kept in private storage and are only delivered through
-        links that expire after 15 minutes. Session cookies and API tokens are stored only as hashes. Access to the
-        server is restricted to the operator.
+        links that expire after 15 minutes, with one exception: the links of the tiles, the small grid images without
+        metadata (section 2.3), stay the same for up to 6 hours and expire after at most 7, so that your browser can
+        keep the tiles. Session cookies and API tokens are stored only as hashes. Access to the server is restricted to
+        the operator.
       </p>
 
       <h2>8. Children</h2>

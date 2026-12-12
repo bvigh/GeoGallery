@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState } from "react";
 import { MapPage } from "@/pages/MapPage";
+import { LibraryPage } from "@/pages/LibraryPage";
 import { TripsPage } from "@/pages/TripsPage";
 import { AlbumsPage } from "@/pages/AlbumsPage";
 import { GamePage } from "@/pages/GamePage";
@@ -11,9 +12,9 @@ import { VideoSoundProvider } from "@/components/settings/VideoSoundProvider";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { useCurrentUser } from "@/components/auth/AuthContext";
 import { api } from "@/api/client";
-import { Map, Images, AlbumIcon, Gamepad2, Upload, Settings, Shield, LogOut } from "lucide-react";
+import { Map, LayoutGrid, Images, AlbumIcon, Gamepad2, Upload, Settings, Shield, LogOut } from "lucide-react";
 import { pushPage, startHistory, useHistoryChange } from "@/lib/history";
-import { currentRoute, routeUrl, tabRoute, type Route, type Tab } from "@/lib/routes";
+import { currentRoute, routeUrl, tabRoute, viewUrls, type Route, type Tab } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 // The route in the URL, as this user may open it: the Admin tab is the map for anyone else.
@@ -24,6 +25,7 @@ function allowedRoute(isAdmin: boolean): Route {
 
 const baseTabs: { id: Tab; label: string; icon: React.ElementType }[] = [
   { id: "map", label: "Map", icon: Map },
+  { id: "library", label: "Library", icon: LayoutGrid },
   { id: "trips", label: "Trips", icon: Images },
   { id: "albums", label: "Albums", icon: AlbumIcon },
   { id: "game", label: "Game", icon: Gamepad2 },
@@ -36,8 +38,8 @@ const adminTab = { id: "admin" as const, label: "Admin", icon: Shield };
 function Shell() {
   const user = useCurrentUser();
   const isAdmin = user.role === "admin";
-  // The URL the app was loaded with picks the tab. The pages read the rest of it (an open gallery)
-  // when they mount.
+  // The URL the app was loaded with picks the tab. The pages read the rest of it (an open grid or
+  // gallery) when they mount.
   const [start] = useState(() => allowedRoute(isAdmin));
   const [active, setActive] = useState<Tab>(start.tab);
   // The map loads every located item: not before its first visit, when a link opened another tab.
@@ -46,14 +48,15 @@ function Shell() {
   const [logoutError, setLogoutError] = useState(false);
   const tabs = isAdmin ? [...baseTabs, adminTab] : baseTabs;
 
-  // A layout effect runs before every page's effects, so a gallery from the URL finds its history
-  // entry ready when it opens. Idempotent, as StrictMode runs it twice.
+  // A layout effect runs before every page's effects, so the views from the URL (a trip's grid and
+  // the gallery over it) find their history entries ready when they open. Idempotent, as
+  // StrictMode runs it twice.
   useLayoutEffect(() => {
-    startHistory(routeUrl(start), routeUrl(tabRoute(start.tab)));
+    startHistory(viewUrls(start), routeUrl(tabRoute(start.tab)));
   }, [start]);
 
   // Back and forward: the entry's tab. useCloseOnBack has closed the views it passed; a page that
-  // mounts for the tab opens the gallery named in the URL.
+  // mounts for the tab opens the grid and gallery named in the URL.
   useHistoryChange(() => setActive(allowedRoute(isAdmin).tab));
 
   const openTab = (tab: Tab) => {
@@ -97,7 +100,8 @@ function Shell() {
               onClick={() => openTab(id)}
               className={cn(
                 buttonClass,
-                // 40px wide below sm, so an admin's seven tabs and Logout fit a 360px phone.
+                // 40px wide below sm, so a user's seven tabs and Logout fit a 360px phone; an
+                // admin's eight overflow it by about 40px, and the strip scrolls sideways.
                 "text-sm touch:min-w-10 sm:touch:min-w-11",
                 active === id
                   ? "bg-primary text-primary-foreground"
@@ -146,6 +150,7 @@ function Shell() {
         )}
         {/* Keyed by the tab: opening another one starts with a fresh boundary. */}
         <ErrorBoundary key={active}>
+          {active === "library" && <LibraryPage />}
           {active === "trips" && <TripsPage />}
           {active === "albums" && <AlbumsPage />}
           {active === "game" && <GamePage />}

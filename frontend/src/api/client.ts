@@ -18,6 +18,7 @@ import type {
   GuessResult,
   LibraryCamera,
   MediaItem,
+  MediaUrls,
   MyStorage,
   OrientationKeyframe,
   ProvenanceResponse,
@@ -118,6 +119,33 @@ async function listMedia(
   }
 }
 
+// One page of GET /api/media, and the cursor of the page after it (null on the last page).
+export interface MediaPage {
+  items: MediaItem[];
+  nextCursor: string | null;
+}
+
+// One page of what listMedia lists, for a grid that loads as it scrolls: the page after `cursor`
+// (the first without one), of `limit` items. include "tile" adds each row's tile; the server then
+// serves at most 500 per page. The signal aborts the request.
+async function listMediaPage(
+  params: QueryParams,
+  {
+    cursor = null,
+    limit,
+    include,
+    signal,
+  }: { cursor?: string | null; limit: number; include?: "tile"; signal?: AbortSignal }
+): Promise<MediaPage> {
+  const query: QueryParams = { ...params, limit: String(limit) };
+  if (include) query.include = include;
+  if (cursor) query.cursor = cursor;
+  const res = await request(withQuery("/media", query), { signal });
+  if (!res.ok) throw new ApiError(`GET /media failed: ${res.status}`, res.status);
+  const items: MediaItem[] = (await res.json()) ?? [];
+  return { items, nextCursor: res.headers.get("X-Next-Cursor") || null };
+}
+
 async function post<T>(path: string, body: unknown): Promise<T> {
   const res = await request(path, jsonInit("POST", body));
   if (!res.ok) throw new ApiError(`POST ${path} failed: ${res.status}`, res.status);
@@ -149,6 +177,13 @@ async function getList<T>(path: string): Promise<T[]> {
 async function getMediaUrl(id: string): Promise<string> {
   const data = await get<{ url: string }>(`/media/${id}/url`);
   return data.url;
+}
+
+// The original's URL and the preview's (null until the server has made it, and from a backend
+// without previews).
+async function getMediaUrls(id: string): Promise<MediaUrls> {
+  const data = await get<{ url: string; preview_url?: string | null }>(`/media/${id}/url`);
+  return { url: data.url, preview_url: data.preview_url ?? null };
 }
 
 async function getKeyframes(id: string): Promise<OrientationKeyframe[]> {
@@ -470,7 +505,9 @@ export const api = {
   patch,
   delete: del,
   listMedia,
+  listMediaPage,
   getMediaUrl,
+  getMediaUrls,
   getKeyframes,
   updateViewSettings,
   replaceKeyframes,

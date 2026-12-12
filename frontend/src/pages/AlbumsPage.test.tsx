@@ -1,13 +1,15 @@
 import type { ComponentProps } from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { api, ApiError } from "@/api/client";
-import { BACK_DEPTH_KEY } from "@/lib/history";
+import { BACK_DEPTH_KEY, startHistory } from "@/lib/history";
 import { readLastViewed, writeLastViewed } from "@/lib/lastViewed";
+import { currentRoute, viewUrls } from "@/lib/routes";
 import { AlbumsPage } from "@/pages/AlbumsPage";
 import { AuthContext } from "@/components/auth/AuthContext";
 import type * as Gallery from "@/components/MediaGalleryOverlay";
+import type * as Grid from "@/components/grid/MediaGrid";
 import type { Album, AlbumMember, CurrentUser, DirectoryUser, MediaItem } from "@/types";
 
 vi.mock("@/api/client", async (importOriginal) => {
@@ -30,15 +32,46 @@ vi.mock("@/api/client", async (importOriginal) => {
 });
 
 type GalleryProps = ComponentProps<typeof Gallery.MediaGalleryOverlay>;
+type GridProps = ComponentProps<typeof Grid.MediaGrid>;
 
-// The real overlay needs Leaflet and media URLs; the page only decides its props.
-const gallery = vi.hoisted(() => ({ props: null as GalleryProps | null }));
-vi.mock("@/components/MediaGalleryOverlay", () => ({
-  MediaGalleryOverlay: (props: GalleryProps) => {
-    gallery.props = props;
-    return <div data-testid="gallery" data-title={props.title} data-params={JSON.stringify(props.params)} />;
-  },
-}));
+// The real grid needs layout, pages and tiles; the page decides its params, and a cell opens its
+// item (CELL: routes take UUIDs only). Its handle's calls are recorded.
+const CELL = vi.hoisted(() => "3f2e1d0c-4b5a-4c69-8d7e-6f5a4b3c2d1e");
+const grid = vi.hoisted(() => ({ props: null as GridProps | null, focusItem: vi.fn(), reload: vi.fn() }));
+vi.mock("@/components/grid/MediaGrid", async () => {
+  const { forwardRef, useImperativeHandle } = await import("react");
+  return {
+    MediaGrid: forwardRef<Grid.MediaGridHandle, GridProps>(function MediaGrid(props, ref) {
+      grid.props = props;
+      useImperativeHandle(ref, () => ({ focusItem: grid.focusItem, reload: grid.reload }), []);
+      return (
+        <div data-testid="grid" data-params={JSON.stringify(props.params)}>
+          <button type="button" onClick={() => props.onOpen({ id: CELL } as MediaItem)}>
+            Open the cell
+          </button>
+        </div>
+      );
+    }),
+  };
+});
+
+// The real overlay needs Leaflet and media URLs; the page only decides its props. With ownsEntry
+// set, it holds a history entry showing its route, as the real one does (on the item it was opened
+// on, which it reports when it closes).
+const gallery = vi.hoisted(() => ({ props: null as GalleryProps | null, ownsEntry: false }));
+vi.mock("@/components/MediaGalleryOverlay", async () => {
+  const { useCloseOnBack } = await import("@/lib/history");
+  const { galleryRoute, routeUrl } = await import("@/lib/routes");
+  return {
+    MediaGalleryOverlay: (props: GalleryProps) => {
+      gallery.props = props;
+      const { route } = props;
+      const url = route ? routeUrl(galleryRoute(route.tab, route.collectionId, props.initialItemId ?? null)) : null;
+      useCloseOnBack(() => props.onClose(props.initialItemId ?? null), gallery.ownsEntry, url);
+      return <div data-testid="gallery" data-title={props.title} data-params={JSON.stringify(props.params)} />;
+    },
+  };
+});
 
 const mockApi = api as unknown as Record<
   | "listMedia"
@@ -155,6 +188,32 @@ function card(name: string): HTMLElement {
   return screen.getByRole("article", { name });
 }
 
+// The album's grid view, full screen over the list.
+const albumView = (name?: string) => screen.queryByRole("dialog", name === undefined ? undefined : { name });
+
+// A card opens its album's grid.
+async function openAlbum(album: Album) {
+  await userEvent.click(await screen.findByRole("button", { name: album.name }));
+  expect(albumView(album.name)).toBeInTheDocument();
+}
+
+// A cell of the grid opens the gallery over it.
+async function openCell() {
+  await userEvent.click(screen.getByRole("button", { name: "Open the cell" }));
+  expect(screen.getByTestId("gallery")).toBeInTheDocument();
+}
+
+async function backToAlbums() {
+  await userEvent.click(screen.getByRole("button", { name: "Back to albums" }));
+  expect(albumView()).not.toBeInTheDocument();
+}
+
+// The app opened at this URL: App's startHistory puts the page's entry under the views' entries.
+function openLink(url: string) {
+  window.history.replaceState(null, "", url);
+  startHistory(viewUrls(currentRoute()), "/albums");
+}
+
 async function openMembers(album: Album) {
   await userEvent.click(await screen.findByRole("button", { name: `Members of ${album.name}` }));
   return screen.findByRole("dialog");
@@ -164,6 +223,8 @@ describe("AlbumsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     gallery.props = null;
+    gallery.ownsEntry = false;
+    grid.props = null;
     window.history.replaceState(null, "", "/albums");
     window.sessionStorage.clear();
     Element.prototype.scrollIntoView = scrollIntoView;
@@ -181,7 +242,10 @@ describe("AlbumsPage", () => {
     mockApi.listMedia.mockResolvedValue([]);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // The grid view's history entry, and any traversal its closing starts, settle before the next test.
+    cleanup();
+    await settleHistory();
     vi.restoreAllMocks();
     delete (Element.prototype as Partial<Element>).scrollIntoView;
   });
@@ -264,44 +328,77 @@ describe("AlbumsPage", () => {
     expect(mockApi.listAlbums).toHaveBeenCalledTimes(1);
   });
 
-  it("opens the gallery with the album's media and refreshes counts on close", async () => {
+  it("opens an album's grid from its card, a cell the gallery over it, and refreshes counts when the grid closes", async () => {
     renderPage();
-    await userEvent.click(await screen.findByRole("button", { name: shared.name }));
+    await openAlbum(shared);
+    const view = albumView(shared.name)!;
+    expect(within(view).getByRole("heading", { name: shared.name })).toBeInTheDocument();
+    expect(within(view).getByText("by Bob · 1 item")).toBeInTheDocument();
+    expect(grid.props).toMatchObject({ params: { album_id: shared.id }, label: shared.name, covered: false });
+    expect(within(view).getByRole("button", { name: "Back to albums" })).toHaveClass("touch:h-11", "touch:w-11");
 
+    await openCell();
     const el = screen.getByTestId("gallery");
     expect(el).toHaveAttribute("data-title", shared.name);
     expect(JSON.parse(el.getAttribute("data-params")!)).toEqual({ album_id: shared.id });
     expect(gallery.props!.subtitle).toBe("by Bob");
-    // In the URL, on its first item.
+    // In the URL, on the cell's item.
     expect(gallery.props!.route).toEqual({ tab: "albums", collectionId: shared.id });
-    expect(gallery.props!.initialItemId).toBeNull();
+    expect(gallery.props!.initialItemId).toBe(CELL);
+    expect(grid.props!.covered).toBe(true);
 
-    act(() => gallery.props!.onClose());
+    // The grid where it was, on the gallery's last item.
+    act(() => gallery.props!.onClose("m7"));
     expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+    expect(grid.focusItem).toHaveBeenCalledWith("m7");
+    expect(mockApi.listAlbums).toHaveBeenCalledTimes(1);
+
+    await backToAlbums();
     expect(mockApi.listAlbums).toHaveBeenCalledTimes(2);
   });
 
-  it("reloads the albums after a time change in the gallery, whose dates follow it, and keeps the gallery", async () => {
+  it("reloads the albums and the grid after a time change in the gallery, whose dates and order follow it, and keeps the gallery", async () => {
     renderPage();
-    await userEvent.click(await screen.findByRole("button", { name: owned.name }));
+    await openAlbum(owned);
+    await openCell();
     expect(mockApi.listAlbums).toHaveBeenCalledTimes(1);
 
     mockApi.listAlbums.mockResolvedValue([{ ...owned, start_date: "2024-01-01T00:00:00Z" }, shared]);
-    await act(async () => gallery.props!.onTimesChanged!({ tripId: "t1", itemId: "m1" }));
+    await act(async () => gallery.props!.onTimesChanged!({ tripId: "t1", itemId: CELL }));
     expect(mockApi.listAlbums).toHaveBeenCalledTimes(2);
+    expect(grid.reload).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", owned.name);
     expect(JSON.parse(screen.getByTestId("gallery").getAttribute("data-params")!)).toEqual({ album_id: owned.id });
     const from = new Date("2024-01-01T00:00:00Z").toLocaleDateString();
     expect(within(card(owned.name)).getByText((text) => text.startsWith(`${from} –`))).toBeInTheDocument();
   });
 
-  describe("last viewed album", () => {
-    it("marks the album whose gallery closed last and scrolls it into view once", async () => {
-      renderPage();
-      await userEvent.click(await screen.findByRole("button", { name: shared.name }));
-      expect(screen.queryByRole("article", { current: true })).not.toBeInTheDocument();
+  it("loads the grid and the albums again when the gallery drops an item, and the albums when it deletes one", async () => {
+    renderPage();
+    await openAlbum(owned);
+    await openCell();
+    // Unticked in the album menu: the grid's header counts the album's items.
+    mockApi.listAlbums.mockResolvedValue([{ ...owned, media_count: owned.media_count - 1 }, shared]);
+    act(() => gallery.props!.onItemDropped!());
+    expect(grid.reload).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mockApi.listAlbums).toHaveBeenCalledTimes(2));
+    const count = owned.media_count - 1;
+    expect(within(albumView(owned.name)!).getByText(new RegExp(`${count} items?$`))).toBeInTheDocument();
+    act(() => gallery.props!.onMediaDeleted!());
+    await waitFor(() => expect(mockApi.listAlbums).toHaveBeenCalledTimes(3));
+  });
 
-      act(() => gallery.props!.onClose());
+  describe("last viewed album", () => {
+    it("marks the album whose grid closed last and scrolls it into view once", async () => {
+      renderPage();
+      await openAlbum(shared);
+      expect(screen.queryByRole("article", { current: true })).not.toBeInTheDocument();
+      await openCell();
+      act(() => gallery.props!.onClose(CELL));
+      expect(screen.queryByRole("article", { current: true })).not.toBeInTheDocument();
+      expect(scrollIntoView).not.toHaveBeenCalled();
+
+      await backToAlbums();
       expect(screen.getByRole("article", { current: true })).toBe(card(shared.name));
       expect(card(shared.name)).toHaveClass("ring-2", "ring-primary");
       expect(card(owned.name)).not.toHaveClass("ring-2");
@@ -314,16 +411,16 @@ describe("AlbumsPage", () => {
       expect(screen.getByRole("article", { current: true })).toBe(card(shared.name));
       expect(scrollIntoView).toHaveBeenCalledTimes(1);
 
-      await userEvent.click(screen.getByRole("button", { name: owned.name }));
-      act(() => gallery.props!.onClose());
+      await openAlbum(owned);
+      await backToAlbums();
       expect(screen.getByRole("article", { current: true })).toBe(card(owned.name));
     });
 
     // A tab switch unmounts the page, and a reload mounts it again too.
     it("keeps the mark when the page mounts again", async () => {
       const { unmount } = renderPage();
-      await userEvent.click(await screen.findByRole("button", { name: shared.name }));
-      act(() => gallery.props!.onClose());
+      await openAlbum(shared);
+      await backToAlbums();
       unmount();
       scrollIntoView.mockClear();
 
@@ -344,8 +441,8 @@ describe("AlbumsPage", () => {
     it("marks the album only until the page unmounts when storage is unavailable", async () => {
       storageUnavailable();
       const { unmount } = renderPage();
-      await userEvent.click(await screen.findByRole("button", { name: shared.name }));
-      act(() => gallery.props!.onClose());
+      await openAlbum(shared);
+      await backToAlbums();
       expect(screen.getByRole("article", { current: true })).toBe(card(shared.name));
       unmount();
 
@@ -362,33 +459,53 @@ describe("AlbumsPage", () => {
     ["member, another member's item", shared, "u-bob", false],
   ])("lets the gallery remove an item: %s", async (_name, album, itemOwner, allowed) => {
     renderPage();
-    await userEvent.click(await screen.findByRole("button", { name: album.name }));
+    await openAlbum(album);
+    await openCell();
     expect(gallery.props!.canRemoveFromAlbum!(makeItem("m1", itemOwner))).toBe(allowed);
   });
 
-  it("closes the gallery and says why when its album leaves the list", async () => {
+  it("closes the grid and the gallery and says why when their album leaves the list", async () => {
     renderPage();
-    await userEvent.click(await screen.findByRole("button", { name: shared.name }));
+    await openAlbum(shared);
+    await openCell();
     // The owner deleted the album meanwhile; the refresh after a removal finds it gone.
     mockApi.listAlbums.mockResolvedValue([owned]);
     await act(() => gallery.props!.onRemoveFromAlbum!(makeItem("m1", "u-me")));
 
     expect(await screen.findByText("That album is not available: it was deleted, or you are not a member.")).toBeInTheDocument();
     expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+    expect(albumView()).not.toBeInTheDocument();
     expect(readLastViewed(me.id, "albums")).toBeNull();
   });
 
-  describe("gallery from the URL", () => {
+  describe("grid and gallery from the URL", () => {
     const ALBUM = "0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11";
     const ITEM = "7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
     const linked: Album = { ...shared, id: ALBUM, name: "Linked" };
+    const here = () => window.location.pathname + window.location.search;
+    const depth = () => (window.history.state as Record<string, unknown> | null)?.[BACK_DEPTH_KEY] ?? 0;
 
-    it("opens at once on the URL's item, and takes the album's name and rights once the list is in", async () => {
+    it("opens the grid at once from the album's link, and names it once the list is in", async () => {
       let resolve!: (albums: Album[]) => void;
       mockApi.listAlbums.mockReturnValue(new Promise((r) => (resolve = r)));
-      window.history.replaceState(null, "", `/albums/${ALBUM}?item=${ITEM}`);
+      openLink(`/albums/${ALBUM}`);
+      renderPage();
+      expect(albumView("Album")).toBeInTheDocument();
+      expect(grid.props!.params).toEqual({ album_id: ALBUM, order: "asc" });
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+
+      await act(async () => resolve([owned, linked]));
+      expect(within(albumView("Linked")!).getByText("by Bob · 1 item")).toBeInTheDocument();
+    });
+
+    it("opens the grid and the gallery at once on the URL's item, and takes the album's name and rights once the list is in", async () => {
+      let resolve!: (albums: Album[]) => void;
+      mockApi.listAlbums.mockReturnValue(new Promise((r) => (resolve = r)));
+      openLink(`/albums/${ALBUM}?item=${ITEM}`);
       renderPage();
 
+      expect(grid.props!.params).toEqual({ album_id: ALBUM, order: "asc" });
+      expect(grid.props!.covered).toBe(true);
       const el = screen.getByTestId("gallery");
       expect(el).toHaveAttribute("data-title", "");
       expect(JSON.parse(el.getAttribute("data-params")!)).toEqual({ album_id: ALBUM });
@@ -403,47 +520,112 @@ describe("AlbumsPage", () => {
       expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", "Linked");
       expect(gallery.props!.subtitle).toBe("by Bob");
       expect(gallery.props!.initialItemId).toBe(ITEM);
+      expect(albumView("Linked")).toBeInTheDocument();
 
       await act(() => gallery.props!.onRemoveFromAlbum!(makeItem("m1", "u-me")));
       expect(mockApi.removeFromAlbum).toHaveBeenCalledWith(ALBUM, { mediaIds: ["m1"] });
     });
 
-    it("closes and says why when the album is not readable", async () => {
-      window.history.replaceState(null, "", `/albums/${ALBUM}?item=${ITEM}`);
+    it("closes both and says why when the album is not readable", async () => {
+      openLink(`/albums/${ALBUM}?item=${ITEM}`);
       renderPage();
       expect(screen.getByTestId("gallery")).toBeInTheDocument();
 
       expect(await screen.findByText("That album is not available: it was deleted, or you are not a member.")).toBeInTheDocument();
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      expect(albumView()).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: owned.name })).toBeInTheDocument();
       expect(screen.queryByRole("article", { current: true })).not.toBeInTheDocument();
       expect(readLastViewed(me.id, "albums")).toBeNull();
+      await settleHistory();
+      expect(here()).toBe("/albums");
     });
 
     it("stays open when the list cannot be loaded", async () => {
       vi.spyOn(console, "error").mockImplementation(() => {});
       mockApi.listAlbums.mockRejectedValue(new Error("offline"));
-      window.history.replaceState(null, "", `/albums/${ALBUM}`);
+      openLink(`/albums/${ALBUM}`);
       renderPage();
+      // Said on the page under the grid, which stays open.
       expect(await screen.findByText("Could not load albums")).toBeInTheDocument();
-      expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", "");
+      expect(albumView("Album")).toBeInTheDocument();
+      expect(grid.props!.params).toEqual({ album_id: ALBUM, order: "asc" });
     });
 
-    // The gallery's entry after back closed it. The mocked gallery owns no entry, so the history
-    // module leaves it again afterwards; the real one takes it over (history.test.tsx).
-    async function forwardOntoGalleryEntry() {
-      window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/albums/${ALBUM}?item=${ITEM}`);
+    it("opens the gallery over the open grid when forward lands on its entry", async () => {
+      gallery.ownsEntry = true;
+      // Routes take UUIDs only: an album whose ID is one.
+      mockApi.listAlbums.mockResolvedValue([owned, linked]);
+      renderPage();
+      await openAlbum(linked);
+      await openCell();
+      await settleHistory();
+      expect(depth()).toBe(2);
+
       await traverse(-1);
+      await settleHistory();
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
       await traverse(1);
+      await settleHistory();
+      expect(screen.getByTestId("gallery")).toBeInTheDocument();
+      expect(gallery.props!.initialItemId).toBe(CELL);
+      expect(albumView("Linked")).toBeInTheDocument();
+      expect(depth()).toBe(2);
+    });
+
+    it("closes the gallery to the grid on back, on the gallery's item, then the grid to the list", async () => {
+      gallery.ownsEntry = true;
+      mockApi.listAlbums.mockResolvedValue([owned, linked]);
+      openLink(`/albums/${ALBUM}?item=${ITEM}`);
+      renderPage();
+      await screen.findByRole("button", { name: "Linked" });
+      await settleHistory();
+      expect(depth()).toBe(2);
+
+      await traverse(-1);
+      await settleHistory();
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      expect(albumView("Linked")).toBeInTheDocument();
+      expect(grid.focusItem).toHaveBeenCalledWith(ITEM);
+      expect(here()).toBe(`/albums/${ALBUM}`);
+
+      await traverse(-1);
+      await settleHistory();
+      expect(albumView()).not.toBeInTheDocument();
+      expect(here()).toBe("/albums");
+      expect(screen.getByRole("article", { current: true })).toBe(card("Linked"));
+    });
+
+    // The entries left behind by back. The mocked gallery owns no entry unless told to, and the
+    // history module leaves an entry nobody takes over again afterwards; the real views take them
+    // over (history.test.tsx).
+    async function backThenForward(withItem: boolean) {
+      window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/albums/${ALBUM}`);
+      if (withItem) window.history.pushState({ [BACK_DEPTH_KEY]: 2 }, "", `/albums/${ALBUM}?item=${ITEM}`);
+      const steps = withItem ? 2 : 1;
+      await traverse(-steps);
+      expect(albumView()).not.toBeInTheDocument();
+      await traverse(steps);
     }
 
-    it("opens again on its item when forward lands on its entry", async () => {
+    it("opens the grid again when forward lands on its entry", async () => {
       mockApi.listAlbums.mockResolvedValue([owned, linked]);
       renderPage();
       await screen.findByRole("button", { name: "Linked" });
 
-      await forwardOntoGalleryEntry();
+      await backThenForward(false);
+      expect(albumView("Linked")).toBeInTheDocument();
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      await settleHistory();
+    });
+
+    it("opens the grid and the gallery on its item when forward lands on the gallery's entry", async () => {
+      mockApi.listAlbums.mockResolvedValue([owned, linked]);
+      renderPage();
+      await screen.findByRole("button", { name: "Linked" });
+
+      await backThenForward(true);
+      expect(albumView("Linked")).toBeInTheDocument();
       expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", "Linked");
       expect(gallery.props!.route).toEqual({ tab: "albums", collectionId: ALBUM });
       expect(gallery.props!.initialItemId).toBe(ITEM);
@@ -454,8 +636,9 @@ describe("AlbumsPage", () => {
       renderPage();
       await screen.findByRole("button", { name: owned.name });
 
-      await forwardOntoGalleryEntry();
+      await backThenForward(true);
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      expect(albumView()).not.toBeInTheDocument();
       expect(screen.getByText("That album is not available: it was deleted, or you are not a member.")).toBeInTheDocument();
       await settleHistory();
     });
@@ -463,20 +646,23 @@ describe("AlbumsPage", () => {
 
   it("removes an item from the album and refreshes the counts", async () => {
     renderPage();
-    await userEvent.click(await screen.findByRole("button", { name: owned.name }));
+    await openAlbum(owned);
+    await openCell();
 
     await act(() => gallery.props!.onRemoveFromAlbum!(makeItem("m1", "u-bob")));
     expect(mockApi.removeFromAlbum).toHaveBeenCalledWith(owned.id, { mediaIds: ["m1"] });
     await waitFor(() => expect(mockApi.listAlbums).toHaveBeenCalledTimes(2));
   });
 
-  it("rejects to keep the item when removing fails, and shows why after the gallery closes", async () => {
+  it("rejects to keep the item when removing fails, and shows why after the album closes", async () => {
     mockApi.removeFromAlbum.mockRejectedValue(new ApiError("POST /albums/a2/media/remove failed: 403", 403));
     renderPage();
-    await userEvent.click(await screen.findByRole("button", { name: shared.name }));
+    await openAlbum(shared);
+    await openCell();
 
     await act(() => expect(gallery.props!.onRemoveFromAlbum!(makeItem("m1", "u-me"))).rejects.toThrow());
-    act(() => gallery.props!.onClose());
+    act(() => gallery.props!.onClose(CELL));
+    await backToAlbums();
     expect(
       await screen.findByText('Could not remove "m1.jpg" from the album: only the album owner can do that')
     ).toBeInTheDocument();

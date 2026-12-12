@@ -21,6 +21,7 @@ vi.mock("@/api/client", async (importOriginal) => {
     api: {
       listMedia: vi.fn(),
       getMediaUrl: vi.fn(),
+      getMediaUrls: vi.fn(),
       getKeyframes: vi.fn(),
       delete: vi.fn(),
       // The real AlbumMenu in the header.
@@ -62,7 +63,11 @@ vi.mock("@/components/slideshow/SlideshowPlayer", () => ({
 vi.mock("react-leaflet", () => ({
   MapContainer: ({ children }: { children: ReactNode }) => <div data-testid="map">{children}</div>,
   TileLayer: () => null,
-  // A button per marker, so a test can click one; it carries the marker's stacking offset.
+  // A button per dot (every located item), so a test can click one.
+  CircleMarker: ({ center, eventHandlers }: { center: [number, number]; eventHandlers?: { click?: () => void } }) => (
+    <button aria-label={`Dot at ${center.join(",")}`} onClick={() => eventHandlers?.click?.()} />
+  ),
+  // The current item's marker; it carries its stacking offset.
   Marker: ({
     position,
     eventHandlers,
@@ -119,7 +124,8 @@ const leafletMap = vi.hoisted(() => {
 });
 
 vi.mock("leaflet", () => ({
-  default: { divIcon: vi.fn(() => ({})), latLngBounds: vi.fn(() => ({})) },
+  // canvas: the renderer the gallery draws its dots with.
+  default: { divIcon: vi.fn(() => ({})), latLngBounds: vi.fn(() => ({})), canvas: vi.fn(() => ({})) },
 }));
 
 // Every URL a 360° viewer was rendered with, in order: the real ones build a WebGL renderer and
@@ -160,6 +166,7 @@ vi.mock("@/components/viewer/Video360", () => ({
 const mockApi = api as unknown as Record<
   | "listMedia"
   | "getMediaUrl"
+  | "getMediaUrls"
   | "getKeyframes"
   | "delete"
   | "listAlbums"
@@ -363,9 +370,10 @@ describe("MediaGalleryOverlay", () => {
     expect(screen.queryByRole("button", { name: "Remove from album" })).not.toBeInTheDocument();
   });
 
-  it("drops the item once it is removed from the album", async () => {
+  it("drops the item once it is removed from the album, and tells the host", async () => {
     const onRemoveFromAlbum = vi.fn().mockResolvedValue(undefined);
-    renderOverlay({ canRemoveFromAlbum: () => true, onRemoveFromAlbum });
+    const onItemDropped = vi.fn();
+    renderOverlay({ canRemoveFromAlbum: () => true, onRemoveFromAlbum, onItemDropped });
     await findPosition("1 / 2");
 
     await userEvent.click(screen.getByRole("button", { name: "Remove from album" }));
@@ -373,6 +381,7 @@ describe("MediaGalleryOverlay", () => {
     expect(onRemoveFromAlbum).toHaveBeenCalledWith(own);
     expect(await findPosition("1 / 1")).toBeInTheDocument();
     expect(screen.getByText("Shared by Bob")).toBeInTheDocument();
+    expect(onItemDropped).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -426,9 +435,10 @@ describe("MediaGalleryOverlay", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(window, "confirm").mockReturnValue(true);
     const onMediaDeleted = vi.fn();
+    const onItemDropped = vi.fn();
     const request = deferred<void>();
     mockApi.delete.mockReturnValue(request.promise);
-    renderOverlay({ onMediaDeleted });
+    renderOverlay({ onMediaDeleted, onItemDropped });
     await findPosition("1 / 2");
 
     await userEvent.click(screen.getByRole("button", { name: "Delete media" }));
@@ -440,14 +450,16 @@ describe("MediaGalleryOverlay", () => {
     expect(getPosition("1 / 2")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete media" })).toBeEnabled();
     expect(onMediaDeleted).not.toHaveBeenCalled();
+    expect(onItemDropped).not.toHaveBeenCalled();
   });
 
   it("drops an item that was already deleted elsewhere", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(window, "confirm").mockReturnValue(true);
     const onMediaDeleted = vi.fn();
+    const onItemDropped = vi.fn();
     mockApi.delete.mockRejectedValue(new ApiError("DELETE /media/own failed: 404", 404));
-    renderOverlay({ onMediaDeleted });
+    renderOverlay({ onMediaDeleted, onItemDropped });
     await findPosition("1 / 2");
 
     await userEvent.click(screen.getByRole("button", { name: "Delete media" }));
@@ -455,9 +467,11 @@ describe("MediaGalleryOverlay", () => {
     expect(await findPosition("1 / 1")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(onMediaDeleted).toHaveBeenCalledTimes(1);
+    expect(onItemDropped).toHaveBeenCalledTimes(1);
   });
 
-  it("closes once the last item is removed", async () => {
+  // Its item is gone: a grid under it has nothing to show it on.
+  it("closes once the last item is removed, naming no item", async () => {
     mockApi.listMedia.mockResolvedValue([own]);
     const { props } = renderOverlay({ canRemoveFromAlbum: () => true, onRemoveFromAlbum: vi.fn().mockResolvedValue(undefined) });
     await findPosition("1 / 1");
@@ -465,6 +479,7 @@ describe("MediaGalleryOverlay", () => {
     await userEvent.click(screen.getByRole("button", { name: "Remove from album" }));
 
     await waitFor(() => expect(props.onClose).toHaveBeenCalledTimes(1));
+    expect(props.onClose).toHaveBeenCalledWith(null);
   });
 
   it("explains a video whose picture the browser cannot decode, for that item only", async () => {
@@ -573,25 +588,39 @@ describe("MediaGalleryOverlay", () => {
     renderOverlay();
     await findPosition("1 / 2");
 
-    await userEvent.click(screen.getByRole("button", { name: "Marker at 48.2,16.4" }));
+    await userEvent.click(screen.getByRole("button", { name: "Dot at 48.2,16.4" }));
 
     expect(await findPosition("2 / 2")).toBeInTheDocument();
     expect(screen.getByText("Shared by Bob")).toBeInTheDocument();
   });
 
-  // Leaflet stacks markers by screen row, so without an offset a marker below would cover it.
-  it("lifts the current item's marker above the others", async () => {
+  // Every located item is a dot on one canvas; only the item on screen has a marker of its own,
+  // lifted above the dots (Leaflet stacks markers by screen row).
+  it("marks the current item over the dots of every located item", async () => {
     mockApi.listMedia.mockResolvedValue([own, { ...shared, lat: 48.2, lng: 16.4 }]);
     renderOverlay();
     await findPosition("1 / 2");
-    const offset = (name: string) => screen.getByRole("button", { name }).getAttribute("data-z-index-offset");
-    expect(offset("Marker at 64.1,-21.9")).toBe("1000");
-    expect(offset("Marker at 48.2,16.4")).toBe("0");
+    const markers = () => screen.getAllByRole("button", { name: /^Marker at / });
+    expect(screen.getByRole("button", { name: "Dot at 64.1,-21.9" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dot at 48.2,16.4" })).toBeInTheDocument();
+    expect(markers()).toHaveLength(1);
+    expect(markers()[0]).toHaveAccessibleName("Marker at 64.1,-21.9");
+    expect(markers()[0]).toHaveAttribute("data-z-index-offset", "1000");
 
-    await userEvent.click(screen.getByRole("button", { name: "Marker at 48.2,16.4" }));
+    await userEvent.click(screen.getByRole("button", { name: "Dot at 48.2,16.4" }));
     expect(await findPosition("2 / 2")).toBeInTheDocument();
-    expect(offset("Marker at 64.1,-21.9")).toBe("0");
-    expect(offset("Marker at 48.2,16.4")).toBe("1000");
+    expect(markers()).toHaveLength(1);
+    expect(markers()[0]).toHaveAccessibleName("Marker at 48.2,16.4");
+  });
+
+  it("has no marker for a current item without a position, and keeps the dots", async () => {
+    mockApi.listMedia.mockResolvedValue([own, { ...shared, lat: null, lng: null }]);
+    renderOverlay();
+    await findPosition("1 / 2");
+    await userEvent.keyboard("{ArrowRight}");
+    expect(await findPosition("2 / 2")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Marker at / })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dot at 64.1,-21.9" })).toBeInTheDocument();
   });
 
   it("shows no map when no item has a location", async () => {
@@ -853,11 +882,11 @@ describe("MediaGalleryOverlay", () => {
       expect(screen.getByText(editorTitle)).toBeInTheDocument();
 
       // On screen the editor covers the mini map; a marker click stands in for any change of item.
-      fireEvent.click(screen.getByRole("button", { name: "Marker at 48.2,16.4" }));
+      fireEvent.click(screen.getByRole("button", { name: "Dot at 48.2,16.4" }));
       expect(await findPosition("2 / 2")).toBeInTheDocument();
       expect(screen.queryByText(editorTitle)).not.toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole("button", { name: "Marker at 64.1,-21.9" }));
+      fireEvent.click(screen.getByRole("button", { name: "Dot at 64.1,-21.9" }));
       expect(await findPosition("1 / 2")).toBeInTheDocument();
       expect(screen.queryByText(editorTitle)).not.toBeInTheDocument();
     });
@@ -1043,6 +1072,7 @@ describe("MediaGalleryOverlay", () => {
       act(() => evidence.props!.onLocationSaved("behind", 12.5, 34.5));
       await waitFor(() => expect(mockApi.listMedia).toHaveBeenCalledTimes(2));
       expect(screen.queryByRole("button", { name: "Marker at 12.5,34.5" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Dot at 12.5,34.5" })).not.toBeInTheDocument();
     });
 
     it("refetches the list after a re-match, keeping the place", async () => {
@@ -1996,16 +2026,43 @@ describe("MediaGalleryOverlay", () => {
     });
 
     it.each([
-      ["album", "albums" as const],
-      ["trip", "trips" as const],
-    ])("opens on the first item and says so when the item is not in the %s", async (noun, tab) => {
-      renderOverlay({ route: { tab, collectionId: "c1" }, initialItemId: "gone" });
+      ["this album", "albums" as const, "c1"],
+      ["this trip", "trips" as const, "c1"],
+      // The Library lists what its filters select, which may leave out an item that is in the library.
+      ["the list", "library" as const, null],
+    ])("opens on the first item and says so when the item is not in %s", async (set, tab, collectionId) => {
+      renderOverlay({ route: { tab, collectionId }, initialItemId: "gone" });
       expect(await findPosition("1 / 2")).toBeInTheDocument();
-      expect(screen.getByRole("status")).toHaveTextContent(`That item is not in this ${noun}.`);
+      expect(screen.getByRole("status")).toHaveTextContent(`That item is not in ${set}.`);
 
       await userEvent.keyboard("{ArrowRight}");
       expect(await findPosition("2 / 2")).toBeInTheDocument();
-      expect(screen.queryByText(`That item is not in this ${noun}.`)).not.toBeInTheDocument();
+      expect(screen.queryByText(`That item is not in ${set}.`)).not.toBeInTheDocument();
+    });
+
+    it("names its item in the Library's URL, which has no collection", async () => {
+      await settleHistory();
+      window.history.replaceState(null, "", "/library");
+      const { unmount } = renderOverlay({ params: {}, route: { tab: "library", collectionId: null }, initialItemId: "shared" });
+      expect(await findPosition("2 / 2")).toBeInTheDocument();
+      await waitFor(() => expect(location()).toBe("/library?item=shared"));
+      await userEvent.keyboard("{ArrowLeft}");
+      await waitFor(() => expect(location()).toBe("/library?item=own"));
+      unmount();
+      await settleHistory();
+      expect(location()).toBe("/library");
+    });
+
+    it("tells the host which item it was on when it closes, by any way", async () => {
+      const { props } = renderOverlay({ route, initialItemId: "shared" });
+      expect(await findPosition("2 / 2")).toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Close gallery" }));
+      expect(props.onClose).toHaveBeenLastCalledWith("shared");
+
+      await userEvent.keyboard("{ArrowLeft}");
+      expect(await findPosition("1 / 2")).toBeInTheDocument();
+      await userEvent.keyboard("{Escape}");
+      expect(props.onClose).toHaveBeenLastCalledWith("own");
     });
 
     it("keeps its item in the URL while loading, then the current item, and leaves the page's URL when closed", async () => {
@@ -2122,6 +2179,38 @@ describe("MediaGalleryOverlay", () => {
       await userEvent.click(screen.getByRole("button", { name: "Next" }));
       expect(await screen.findByRole("img", { name: "shared.jpg" })).toHaveAttribute("src", "https://s3.example/shared");
       expect(screen.queryByText("You no longer have access to this item")).not.toBeInTheDocument();
+    });
+
+    describe("a HEIC photo", () => {
+      const heic = makeItem("heic", { filename: "IMG_0001.HEIC", taken_at: "2025-06-03T10:00:00Z" });
+
+      it("is shown from its JPEG preview, which a browser decodes", async () => {
+        mockApi.listMedia.mockResolvedValue([heic]);
+        mockApi.getMediaUrls.mockResolvedValue({ url: "https://s3.example/orig.heic", preview_url: "https://s3.example/prev.jpg" });
+        renderOverlay();
+        expect(await screen.findByRole("img", { name: "IMG_0001.HEIC" })).toHaveAttribute("src", "https://s3.example/prev.jpg");
+        expect(mockApi.getMediaUrls).toHaveBeenCalledWith("heic");
+        expect(mockApi.getMediaUrl).not.toHaveBeenCalled();
+      });
+
+      it.each([".heif", ".heic"])("is shown from its original until the preview is made (%s)", async (ext) => {
+        mockApi.listMedia.mockResolvedValue([{ ...heic, filename: `photo${ext}` }]);
+        mockApi.getMediaUrls.mockResolvedValue({ url: "https://s3.example/orig", preview_url: null });
+        renderOverlay();
+        expect(await screen.findByRole("img", { name: `photo${ext}` })).toHaveAttribute("src", "https://s3.example/orig");
+      });
+
+      it("leaves other photos, and HEIC files of other kinds, on their originals", async () => {
+        const video = makeItem("clip", { filename: "clip.heic", media_type: "video", taken_at: "2025-06-04T10:00:00Z" });
+        mockApi.listMedia.mockResolvedValue([own, video]);
+        mockApi.getMediaUrl.mockImplementation((id: string) => Promise.resolve(`https://s3.example/${id}`));
+        renderOverlay();
+        expect(await screen.findByRole("img", { name: "own.jpg" })).toHaveAttribute("src", "https://s3.example/own");
+        await userEvent.click(screen.getByRole("button", { name: "Next" }));
+        await findPosition("2 / 2");
+        expect(mockApi.getMediaUrls).not.toHaveBeenCalled();
+        expect(mockApi.getMediaUrl).toHaveBeenCalledWith("clip");
+      });
     });
 
     it("keeps the current item's URL when a slower one for the previous item arrives", async () => {

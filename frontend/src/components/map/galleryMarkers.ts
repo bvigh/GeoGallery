@@ -17,22 +17,3 @@ export const CURRENT_MARKER_ICON: L.DivIcon = L.divIcon({
   iconSize: [16, 16],
   iconAnchor: [8, 8],
 });
-
-function dot(color: string): L.DivIcon {
-  return L.divIcon({
-    className: "",
-    html: `<div style="width:12px;height:12px;border-radius:50%;background:${color};border:2px solid white;box-shadow:0 1px 3px rgba(0,0,0,.4)"></div>`,
-    iconSize: [12, 12],
-    iconAnchor: [6, 6],
-  });
-}
-
-// One icon per colour, made once and shared by every marker of that colour. react-leaflet calls
-// setIcon whenever a marker's icon prop is another object, so an icon made per call would rebuild
-// every marker's element on every render of the map's host.
-const SURE_ICON = dot(MARKER_COLORS.sure);
-const UNSURE_ICON = dot(MARKER_COLORS.unsure);
-
-export function galleryMarkerIcon(item: { gps_confidence?: number | null }): L.DivIcon {
-  return markerColor(item) === MARKER_COLORS.unsure ? UNSURE_ICON : SURE_ICON;
-}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type RefObject } from "react";
 
-// The trip or album whose gallery the user closed last, so its page can mark that card after the
-// gallery closes, after a tab switch and after a reload. It lives in sessionStorage, so it ends
+// The trip or album whose grid the user closed last, so its page can mark that card after the grid
+// closes, after a tab switch and after a reload. It lives in sessionStorage, so it ends
 // with the browser tab, and is kept per user: an album two users share must not show one user's
 // choice to the other after a sign-out in the same tab. Storage can be missing or throw (a private
 // window, blocked site data, a full quota); then the page remembers the ID only while it is mounted.
@@ -45,7 +45,7 @@ export function useLastViewed(userId: string, page: LastViewedPage): [string | n
 }
 
 // Scrolls the marked card into view whenever the list comes into sight: once it has loaded, and
-// again each time a gallery over it closes. "nearest" leaves a card that is already in view alone.
+// again each time the trip's or album's grid over it closes. "nearest" leaves a card that is already in view alone.
 export function useRevealLastViewed(card: RefObject<HTMLElement | null>, listInSight: boolean): void {
   useEffect(() => {
     if (listInSight) card.current?.scrollIntoView({ block: "nearest" });

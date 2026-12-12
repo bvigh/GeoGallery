@@ -87,9 +87,17 @@ test("alice shares an upload with bob through an album, then removes him", async
     await expect(bobCard).toContainText("Owner: Alice Test");
     await expect(bobCard).toContainText("2 members · 1 item");
 
-    // The open gallery and its item are in the URL: a reload opens them again, back then closes
-    // the gallery before it leaves the tab, and forward opens it again on the same item.
+    // The card opens the album's grid, and its cell the gallery over it. Both are in the URL: a
+    // reload opens them again, back closes the gallery to the grid and the grid before it leaves
+    // the tab, and forward opens them again on the same item.
     await bobCard.getByRole("button", { name: albumName, exact: true }).click();
+    const bobGrid = bob.getByRole("grid", { name: albumName });
+    await expect(bobGrid).toBeVisible();
+    await expect(bob).toHaveURL(new RegExp(`/albums/${albumId}$`));
+    const cell = bobGrid.getByRole("gridcell");
+    await expect(cell).toHaveCount(1);
+    await expect(cell).toHaveAccessibleName(/^Photo, .*, shared by Alice Test$/);
+    await cell.click();
     await expect(bob.getByText("1 / 1")).toBeVisible();
     await expect(bob).toHaveURL(new RegExp(`/albums/${albumId}\\?item=[0-9a-f-]{36}$`));
     const galleryUrl = bob.url();
@@ -100,9 +108,15 @@ test("alice shares an upload with bob through an album, then removes him", async
     await expect(bob).toHaveURL(galleryUrl);
     await bob.goBack();
     await expect(bob.getByRole("button", { name: "Close gallery" })).toHaveCount(0);
+    await expect(bobGrid).toBeVisible();
+    await expect(bob).toHaveURL(new RegExp(`/albums/${albumId}$`));
+    // The gallery's item has the focus in the grid it returned to.
+    await expect(cell).toBeFocused();
+    await bob.goBack();
+    await expect(bobGrid).toHaveCount(0);
     await expect(bobCard).toBeVisible();
     await expect(bob).toHaveURL(/\/albums$/);
-    // On the gallery's own entry: the forward is the only traversal, so the URL never flashes back
+    // On the views' own entries: the forward is the only traversal, so the URL never flashes back
     // to the album list's.
     await bob.evaluate(() => {
       const counted = window as unknown as { e2ePops: number };
@@ -110,11 +124,16 @@ test("alice shares an upload with bob through an album, then removes him", async
       window.addEventListener("popstate", () => counted.e2ePops++);
     });
     await bob.goForward();
+    await expect(bobGrid).toBeVisible();
+    await expect(bob).toHaveURL(new RegExp(`/albums/${albumId}$`));
+    await bob.goForward();
     await expect(bob.getByText("1 / 1")).toBeVisible();
     await expect(bob).toHaveURL(galleryUrl);
-    expect(await bob.evaluate(() => (window as unknown as { e2ePops: number }).e2ePops)).toBe(1);
+    expect(await bob.evaluate(() => (window as unknown as { e2ePops: number }).e2ePops)).toBe(2);
     await bob.goBack();
     await expect(bob.getByRole("button", { name: "Close gallery" })).toHaveCount(0);
+    await bob.goBack();
+    await expect(bobGrid).toHaveCount(0);
     await expect(bob).toHaveURL(/\/albums$/);
 
     await alice.getByRole("button", { name: `Members of ${albumName}` }).click();

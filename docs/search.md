@@ -1,6 +1,6 @@
 # Search — design
 
-Status: draft, 2026-11-22. Step 0's tiles and previews and how they are served (#98) are built, and "Implementation notes" at the end lists where the code differs from this plan. Its grids and Steps 1 to 3 are not built. It widens #35 (search by name, date, label and place) to search by what photos and videos show, and puts thumbnails and grids in front of it, because results need both. "Decisions" holds what was decided on 2026-11-22, and no question is left open; "To measure before building" lists the three things to test first. Sizes, times and costs are estimated for one real library (about 155 GB of video in 610 clips, plus the photos). Figures marked as measured were taken on 2 vCPUs, and prices are list prices of November 2026.
+Status: draft, 2026-11-22. Step 0 (#98) is built, and "Implementation notes" at the end lists where its code differs from this plan. Steps 1 to 3 are not built. It widens #35 (search by name, date, label and place) to search by what photos and videos show, and puts thumbnails and grids in front of it, because results need both. "Decisions" holds what was decided on 2026-11-22, and no question is left open; "To measure before building" lists the three things to test first. Sizes, times and costs are estimated for one real library (about 155 GB of video in 610 clips, plus the photos). Figures marked as measured were taken on 2 vCPUs, and prices are list prices of November 2026.
 
 ## Goal and terms
 
@@ -337,3 +337,13 @@ Where the code of Step 0 differs from or adds to the plan above. `CLAUDE.md` doc
 **Serving**
 - Caching ("To measure before building", point 3): MinIO AIStor and SeaweedFS 4.52 keep a stored `Cache-Control` and honour `response-cache-control`, also on a URL signed 5 h 59 min before it is used (`internal/storage/s3_compat_test.go`, opt-in). Any other S3 service the media moves to must pass that test first.
 - `GET /api/media` also gains `order=asc`, so a trip's or album's grid lists in its gallery's order, and each row's `duration_sec`. `GET /api/media/{id}/url` returns the preview's URL beside the original's (`preview_url`, `null` until it is made).
+
+**Grids**
+- Cells are at least 110 px on phones, not about 100: still three columns from 360 to 430 px.
+- A trip's or album's grid lists oldest first, the order its gallery shows. The Library lists newest first, as planned, so its gallery, oldest first like every gallery, steps the other way.
+- A trip's or album's grid opens full screen with a history entry of its own, and a link to an item opens the grid and the gallery over it, each on its own entry: back closes the gallery to the grid, then the grid.
+- Keys besides the arrows: Home and End, Ctrl+Home and Ctrl+End (the first and the last cell loaded), PageUp and PageDown; Space opens like Enter. Closing the gallery focuses the cell of the item it was on, loading pages until it is there.
+- A tile that fails on a page loaded more than 50 minutes earlier asks for that page again by its cursor and takes the new URLs.
+- The gallery shows a HEIC or HEIF photo from its preview once one exists. The Map card, the Game, a challenge's rounds and the slideshow still load originals, as "Serving" leaves for later.
+- The gallery's corner map draws every located item as a dot on one canvas and only the current item as a marker: a Library gallery can hold the whole library, and a marker per item took seconds to mount.
+- The Library's gallery loads its whole filtered list before it opens, as every gallery does.

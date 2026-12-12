@@ -1,13 +1,15 @@
 import type { ComponentProps } from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { api, ApiError } from "../api/client";
-import { BACK_DEPTH_KEY } from "@/lib/history";
+import { BACK_DEPTH_KEY, startHistory } from "@/lib/history";
 import { readLastViewed, writeLastViewed } from "@/lib/lastViewed";
+import { currentRoute, viewUrls } from "@/lib/routes";
 import { TripsPage } from "./TripsPage";
 import { AuthContext } from "@/components/auth/AuthContext";
 import type * as Gallery from "@/components/MediaGalleryOverlay";
+import type * as Grid from "@/components/grid/MediaGrid";
 import { FOLLOWUP_FAILED_SHIFT, SHIFT_OUTCOME_UNKNOWN } from "@/lib/timeEdit";
 import type { Album, CurrentUser, MediaItem, Trip } from "../types";
 
@@ -32,10 +34,33 @@ vi.mock("../api/client", async (importOriginal) => {
 });
 
 type GalleryProps = ComponentProps<typeof Gallery.MediaGalleryOverlay>;
+type GridProps = ComponentProps<typeof Grid.MediaGrid>;
+
+// The real grid needs layout, pages and tiles; the page decides its params, and a cell opens its
+// item (CELL: routes take UUIDs only). Its handle's calls are recorded.
+const CELL = vi.hoisted(() => "3f2e1d0c-4b5a-4c69-8d7e-6f5a4b3c2d1e");
+const grid = vi.hoisted(() => ({ props: null as GridProps | null, focusItem: vi.fn(), reload: vi.fn() }));
+vi.mock("@/components/grid/MediaGrid", async () => {
+  const { forwardRef, useImperativeHandle } = await import("react");
+  return {
+    MediaGrid: forwardRef<Grid.MediaGridHandle, GridProps>(function MediaGrid(props, ref) {
+      grid.props = props;
+      useImperativeHandle(ref, () => ({ focusItem: grid.focusItem, reload: grid.reload }), []);
+      return (
+        <div data-testid="grid" data-params={JSON.stringify(props.params)} data-covered={String(!!props.covered)}>
+          <button type="button" onClick={() => props.onOpen({ id: CELL } as MediaItem)}>
+            Open m1
+          </button>
+        </div>
+      );
+    }),
+  };
+});
 
 // The real overlay needs Leaflet and media URLs; the page only decides its props. With ownsEntry
 // set, it holds a history entry showing its route, as the real one does (on the item it was opened
-// on), and openNested opens a view without a URL over it (the evidence view).
+// on, which it reports when it closes), and openNested opens a view without a URL over it (the
+// evidence view).
 const gallery = vi.hoisted(() => ({
   props: null as GalleryProps | null,
   ownsEntry: false,
@@ -52,7 +77,7 @@ vi.mock("@/components/MediaGalleryOverlay", async () => {
       gallery.openNested = () => setNested(true);
       const { route } = props;
       const url = route ? routeUrl(galleryRoute(route.tab, route.collectionId, props.initialItemId ?? null)) : null;
-      useCloseOnBack(props.onClose, gallery.ownsEntry, url);
+      useCloseOnBack(() => props.onClose(props.initialItemId ?? null), gallery.ownsEntry, url);
       useCloseOnBack(() => setNested(false), nested);
       return (
         <div
@@ -128,6 +153,32 @@ function card(name: string): HTMLElement {
   return screen.getByRole("article", { name });
 }
 
+// The trip's grid view, full screen over the list.
+const tripView = (name?: string) => screen.queryByRole("dialog", name === undefined ? undefined : { name });
+
+// A card opens its trip's grid.
+async function openTrip(name: string) {
+  await userEvent.click(within(await screen.findByRole("article", { name })).getByText(name));
+  expect(tripView(name)).toBeInTheDocument();
+}
+
+// A cell of the grid opens the gallery over it.
+async function openCell() {
+  await userEvent.click(screen.getByRole("button", { name: "Open m1" }));
+  expect(screen.getByTestId("gallery")).toBeInTheDocument();
+}
+
+// The app opened at this URL: App's startHistory puts the page's entry under the views' entries.
+function openLink(url: string) {
+  window.history.replaceState(null, "", url);
+  startHistory(viewUrls(currentRoute()), "/trips");
+}
+
+async function backToTrips() {
+  await userEvent.click(screen.getByRole("button", { name: "Back to trips" }));
+  expect(tripView()).not.toBeInTheDocument();
+}
+
 function storageUnavailable() {
   vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
     throw new DOMException("The operation is insecure.", "SecurityError");
@@ -171,6 +222,7 @@ describe("TripsPage", () => {
     gallery.props = null;
     gallery.ownsEntry = false;
     gallery.openNested = null;
+    grid.props = null;
     window.history.replaceState(null, "", "/trips");
     window.sessionStorage.clear();
     Element.prototype.scrollIntoView = scrollIntoView;
@@ -181,7 +233,10 @@ describe("TripsPage", () => {
     mockApi.addToAlbum.mockResolvedValue({ added: 42 });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // The grid view's history entry, and any traversal its closing starts, settle before the next test.
+    cleanup();
+    await settleHistory();
     vi.restoreAllMocks();
     delete (Element.prototype as Partial<Element>).scrollIntoView;
   });
@@ -203,28 +258,79 @@ describe("TripsPage", () => {
     expect(input).toBeInTheDocument();
   });
 
-  it("opens the gallery for a trip's media", async () => {
+  it("opens a trip's grid from its card, and a cell opens the gallery over it on that item", async () => {
     renderPage();
-    await userEvent.click(await screen.findByText("Tokyo Winter"));
+    await openTrip("Tokyo Winter");
+    const view = tripView("Tokyo Winter")!;
+    expect(within(view).getByRole("heading", { name: "Tokyo Winter" })).toBeInTheDocument();
+    expect(within(view).getByText("5 items")).toBeInTheDocument();
+    expect(grid.props).toMatchObject({ params: { trip_id: "t2" }, label: "Tokyo Winter", covered: false });
+    expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+    // The back button is finger-sized.
+    expect(within(view).getByRole("button", { name: "Back to trips" })).toHaveClass("touch:h-11", "touch:w-11");
 
+    await openCell();
     const el = screen.getByTestId("gallery");
     expect(el).toHaveAttribute("data-title", "Tokyo Winter");
     expect(JSON.parse(el.getAttribute("data-params")!)).toEqual({ trip_id: "t2" });
-    // In the URL, on its first item.
+    // In the URL, on the cell's item; the grid under it leaves the keys to it.
     expect(gallery.props!.route).toEqual({ tab: "trips", collectionId: "t2" });
-    expect(gallery.props!.initialItemId).toBeNull();
+    expect(gallery.props!.initialItemId).toBe(CELL);
+    expect(grid.props!.covered).toBe(true);
 
-    act(() => gallery.props!.onClose());
+    // Closing the gallery shows the grid where it was, on the gallery's last item.
+    act(() => gallery.props!.onClose("m7"));
     expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+    expect(tripView("Tokyo Winter")).toBeInTheDocument();
+    expect(grid.focusItem).toHaveBeenCalledWith("m7");
+    expect(grid.props!.covered).toBe(false);
+
+    // A gallery that closed because it was emptied names no item.
+    await openCell();
+    grid.focusItem.mockClear();
+    act(() => gallery.props!.onClose(null));
+    expect(grid.focusItem).not.toHaveBeenCalled();
+
+    await backToTrips();
+    expect(screen.queryByTestId("grid")).not.toBeInTheDocument();
+  });
+
+  it("closes the grid on Escape, but not while the gallery is over it", async () => {
+    renderPage();
+    await openTrip("Tokyo Winter");
+    await openCell();
+    await userEvent.keyboard("{Escape}");
+    expect(tripView("Tokyo Winter")).toBeInTheDocument();
+
+    act(() => gallery.props!.onClose(CELL));
+    await userEvent.keyboard("{Escape}");
+    expect(tripView()).not.toBeInTheDocument();
+  });
+
+  it("loads the grid again when the gallery drops an item, and the trips when it deletes one", async () => {
+    renderPage();
+    await openTrip("Iceland 2024");
+    await openCell();
+    expect(mockApi.get).toHaveBeenCalledTimes(1);
+
+    act(() => gallery.props!.onItemDropped!());
+    expect(grid.reload).toHaveBeenCalledTimes(1);
+    await act(async () => gallery.props!.onMediaDeleted!());
+    expect(mockApi.get).toHaveBeenCalledTimes(2);
   });
 
   describe("last viewed trip", () => {
-    it("marks the trip whose gallery closed last and scrolls it into view", async () => {
+    it("marks the trip whose grid closed last and scrolls it into view", async () => {
       renderPage();
-      await userEvent.click(await screen.findByText("Tokyo Winter"));
+      await openTrip("Tokyo Winter");
       expect(screen.queryByRole("article", { current: true })).not.toBeInTheDocument();
+      // Not while a gallery over the grid closes: the list is not in sight yet.
+      await openCell();
+      act(() => gallery.props!.onClose(CELL));
+      expect(screen.queryByRole("article", { current: true })).not.toBeInTheDocument();
+      expect(scrollIntoView).not.toHaveBeenCalled();
 
-      act(() => gallery.props!.onClose());
+      await backToTrips();
       expect(screen.getByRole("article", { current: true })).toBe(card("Tokyo Winter"));
       expect(card("Tokyo Winter")).toHaveClass("ring-2", "ring-primary");
       expect(card("Iceland 2024")).not.toHaveClass("ring-2");
@@ -232,8 +338,8 @@ describe("TripsPage", () => {
       expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
       expect(scrollIntoView.mock.contexts[0]).toBe(card("Tokyo Winter"));
 
-      await userEvent.click(screen.getByText("Iceland 2024"));
-      act(() => gallery.props!.onClose());
+      await openTrip("Iceland 2024");
+      await backToTrips();
       expect(screen.getByRole("article", { current: true })).toBe(card("Iceland 2024"));
       expect(scrollIntoView.mock.contexts[1]).toBe(card("Iceland 2024"));
     });
@@ -241,8 +347,8 @@ describe("TripsPage", () => {
     // A tab switch unmounts the page, and a reload mounts it again too.
     it("keeps the mark when the page mounts again", async () => {
       const { unmount } = renderPage();
-      await userEvent.click(await screen.findByText("Tokyo Winter"));
-      act(() => gallery.props!.onClose());
+      await openTrip("Tokyo Winter");
+      await backToTrips();
       unmount();
       scrollIntoView.mockClear();
 
@@ -264,8 +370,8 @@ describe("TripsPage", () => {
     it("marks the trip only until the page unmounts when storage is unavailable", async () => {
       storageUnavailable();
       const { unmount } = renderPage();
-      await userEvent.click(await screen.findByText("Tokyo Winter"));
-      act(() => gallery.props!.onClose());
+      await openTrip("Tokyo Winter");
+      await backToTrips();
       expect(screen.getByRole("article", { current: true })).toBe(card("Tokyo Winter"));
       unmount();
 
@@ -275,17 +381,37 @@ describe("TripsPage", () => {
     });
   });
 
-  describe("gallery from the URL", () => {
+  describe("grid and gallery from the URL", () => {
     const TRIP = "0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11";
     const ITEM = "7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
     const named: Trip = { ...sampleTrips[0], id: TRIP, name: "Named trip", user_edited: true };
+    const here = () => window.location.pathname + window.location.search;
+    const depth = () => (window.history.state as Record<string, unknown> | null)?.[BACK_DEPTH_KEY] ?? 0;
 
-    it("opens at once on the URL's item, and names the trip once the list is in", async () => {
+    it("opens the grid at once from the trip's link, and names it once the list is in", async () => {
       let resolve!: (trips: Trip[]) => void;
       mockApi.get.mockReturnValue(new Promise((r) => (resolve = r)));
-      window.history.replaceState(null, "", `/trips/${TRIP}?item=${ITEM}`);
+      openLink(`/trips/${TRIP}`);
       renderPage();
 
+      expect(grid.props!.params).toEqual({ trip_id: TRIP, order: "asc" });
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      expect(tripView("Trip")).toBeInTheDocument();
+
+      await act(async () => resolve([...sampleTrips, named]));
+      const view = tripView("Named trip")!;
+      expect(within(view).getByText("42 items")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("opens the grid and the gallery over it at once from an item's link, and names them once the list is in", async () => {
+      let resolve!: (trips: Trip[]) => void;
+      mockApi.get.mockReturnValue(new Promise((r) => (resolve = r)));
+      openLink(`/trips/${TRIP}?item=${ITEM}`);
+      renderPage();
+
+      expect(grid.props!.params).toEqual({ trip_id: TRIP, order: "asc" });
+      expect(grid.props!.covered).toBe(true);
       const el = screen.getByTestId("gallery");
       expect(el).toHaveAttribute("data-title", "");
       expect(JSON.parse(el.getAttribute("data-params")!)).toEqual({ trip_id: TRIP });
@@ -294,11 +420,12 @@ describe("TripsPage", () => {
 
       await act(async () => resolve([...sampleTrips, named]));
       expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", "Named trip");
+      expect(tripView("Named trip")).toBeInTheDocument();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
-    it("closes and says why when the trip is not in the caller's list", async () => {
-      window.history.replaceState(null, "", `/trips/${TRIP}?item=${ITEM}`);
+    it("closes both and says why when the trip is not in the caller's list", async () => {
+      openLink(`/trips/${TRIP}?item=${ITEM}`);
       renderPage();
       expect(screen.getByTestId("gallery")).toBeInTheDocument();
 
@@ -306,21 +433,24 @@ describe("TripsPage", () => {
         "That trip is not available. Trips you have not edited get new links after each upload or time change."
       );
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      expect(tripView()).not.toBeInTheDocument();
       expect(screen.getByText("Iceland 2024")).toBeInTheDocument();
       expect(screen.queryByRole("article", { current: true })).not.toBeInTheDocument();
       expect(readLastViewed(me.id, "trips")).toBeNull();
     });
 
-    it("scrolls to the last viewed trip only once it closes, and then marks its own", async () => {
+    it("scrolls to the last viewed trip only once the grid closes, and then marks its own", async () => {
       writeLastViewed(me.id, "trips", "t2");
       mockApi.get.mockResolvedValue([...sampleTrips, named]);
-      window.history.replaceState(null, "", `/trips/${TRIP}?item=${ITEM}`);
+      openLink(`/trips/${TRIP}?item=${ITEM}`);
       renderPage();
-      await screen.findByText("Named trip", { selector: "h2" });
+      await screen.findByText("Named trip", { selector: "article h2" });
       expect(screen.getByRole("article", { current: true })).toBe(card("Tokyo Winter"));
       expect(scrollIntoView).not.toHaveBeenCalled();
 
-      act(() => gallery.props!.onClose());
+      act(() => gallery.props!.onClose(ITEM));
+      expect(scrollIntoView).not.toHaveBeenCalled();
+      await backToTrips();
       expect(screen.getByRole("article", { current: true })).toBe(card("Named trip"));
       expect(scrollIntoView).toHaveBeenCalledTimes(1);
       expect(scrollIntoView.mock.contexts[0]).toBe(card("Named trip"));
@@ -330,39 +460,101 @@ describe("TripsPage", () => {
     it("stays open, without a name, when the list cannot be loaded", async () => {
       vi.spyOn(console, "error").mockImplementation(() => {});
       mockApi.get.mockRejectedValue(new Error("offline"));
-      window.history.replaceState(null, "", `/trips/${TRIP}`);
+      openLink(`/trips/${TRIP}`);
       renderPage();
       await act(async () => {});
-      expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", "");
-      expect(gallery.props!.initialItemId).toBeNull();
+      expect(tripView("Trip")).toBeInTheDocument();
+      expect(grid.props!.params).toEqual({ trip_id: TRIP, order: "asc" });
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
     });
 
-    // The gallery's entry after back closed it. The mocked gallery owns no entry, so the history
-    // module leaves it again afterwards; the real one takes it over (history.test.tsx).
-    async function forwardOntoGalleryEntry() {
-      window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/trips/${TRIP}?item=${ITEM}`);
+    // Each view owns its entry: the grid's showing the trip, the gallery's its item.
+    it("closes the gallery to the grid on back, on the gallery's item, then the grid to the list", async () => {
+      gallery.ownsEntry = true;
+      mockApi.get.mockResolvedValue([...sampleTrips, named]);
+      openLink(`/trips/${TRIP}?item=${ITEM}`);
+      renderPage();
+      await screen.findByText("Named trip", { selector: "article h2" });
+      await settleHistory();
+      expect(depth()).toBe(2);
+      expect(here()).toBe(`/trips/${TRIP}?item=${ITEM}`);
+
       await traverse(-1);
+      await settleHistory();
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
-      await traverse(1);
+      expect(tripView("Named trip")).toBeInTheDocument();
+      expect(grid.focusItem).toHaveBeenCalledWith(ITEM);
+      expect(here()).toBe(`/trips/${TRIP}`);
+
+      await traverse(-1);
+      await settleHistory();
+      expect(tripView()).not.toBeInTheDocument();
+      expect(here()).toBe("/trips");
+      expect(screen.getByRole("article", { current: true })).toBe(card("Named trip"));
+    });
+
+    // The entries left behind by back. The mocked gallery owns no entry unless told to, and the
+    // history module leaves an entry nobody takes over again afterwards; the real views take them
+    // over (history.test.tsx).
+    async function backThenForward(to: string, steps: number) {
+      window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/trips/${TRIP}`);
+      if (to.includes("?")) window.history.pushState({ [BACK_DEPTH_KEY]: 2 }, "", to);
+      await traverse(-steps);
+      expect(tripView()).not.toBeInTheDocument();
+      await traverse(steps);
     }
 
-    it("opens again on its item when forward lands on its entry", async () => {
+    it("opens the grid again when forward lands on its entry", async () => {
       mockApi.get.mockResolvedValue([...sampleTrips, named]);
       renderPage();
       await screen.findByText("Named trip");
 
-      await forwardOntoGalleryEntry();
+      await backThenForward(`/trips/${TRIP}`, 1);
+      expect(tripView("Named trip")).toBeInTheDocument();
+      expect(grid.props!.params).toEqual({ trip_id: TRIP, order: "asc" });
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      await settleHistory();
+    });
+
+    it("opens the grid and the gallery on its item when forward lands on the gallery's entry", async () => {
+      mockApi.get.mockResolvedValue([...sampleTrips, named]);
+      renderPage();
+      await screen.findByText("Named trip");
+
+      await backThenForward(`/trips/${TRIP}?item=${ITEM}`, 2);
+      expect(tripView("Named trip")).toBeInTheDocument();
       expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", "Named trip");
       expect(gallery.props!.route).toEqual({ tab: "trips", collectionId: TRIP });
       expect(gallery.props!.initialItemId).toBe(ITEM);
       await settleHistory();
     });
 
+    it("opens the gallery over the open grid when forward lands on its entry", async () => {
+      gallery.ownsEntry = true;
+      mockApi.get.mockResolvedValue([...sampleTrips, named]);
+      renderPage();
+      await openTrip("Named trip");
+      await openCell();
+      await settleHistory();
+      expect(depth()).toBe(2);
+
+      await traverse(-1);
+      await settleHistory();
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      await traverse(1);
+      await settleHistory();
+      expect(screen.getByTestId("gallery")).toBeInTheDocument();
+      expect(gallery.props!.initialItemId).toBe(CELL);
+      expect(tripView("Named trip")).toBeInTheDocument();
+      expect(depth()).toBe(2);
+    });
+
     it("says why when forward lands on the entry of a trip that is gone", async () => {
       renderPage();
       await screen.findByText("Iceland 2024");
 
-      await forwardOntoGalleryEntry();
+      await backThenForward(`/trips/${TRIP}?item=${ITEM}`, 2);
+      expect(tripView()).not.toBeInTheDocument();
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
       expect(screen.getByRole("alert")).toHaveTextContent("That trip is not available.");
       await settleHistory();
@@ -530,7 +722,7 @@ describe("TripsPage", () => {
       expect(mockApi.get).toHaveBeenLastCalledWith("/trips");
       // The card now opens the trip under its new ID.
       await userEvent.click(screen.getByText("Iceland 2024"));
-      expect(gallery.props!.params).toEqual({ trip_id: "t1-new" });
+      expect(grid.props!.params).toEqual({ trip_id: "t1-new", order: "asc" });
       await settleHistory();
     });
 
@@ -704,72 +896,93 @@ describe("TripsPage", () => {
 
     async function openIceland() {
       renderPage();
-      await userEvent.click(await screen.findByText("Iceland 2024"));
+      await openTrip("Iceland 2024");
+      await openCell();
       expect(gallery.props!.params).toEqual({ trip_id: "t1" });
     }
 
-    it("keeps the gallery on a trip that is still listed, under its new name", async () => {
+    it("keeps the grid and the gallery on a trip that is still listed, under its new name, the grid in its new order", async () => {
       await openIceland();
       mockApi.get.mockResolvedValue([{ ...sampleTrips[0], name: "Iceland, renamed" }, sampleTrips[1]]);
-      await act(async () => gallery.props!.onTimesChanged!({ tripId: "t-other", itemId: "m1" }));
+      await act(async () => gallery.props!.onTimesChanged!({ tripId: "t-other", itemId: CELL }));
 
       expect(mockApi.get).toHaveBeenCalledTimes(2);
       expect(gallery.props!.params).toEqual({ trip_id: "t1" });
       expect(screen.getByTestId("gallery")).toHaveAttribute("data-title", "Iceland, renamed");
+      expect(grid.props!.params).toEqual({ trip_id: "t1", order: "asc" });
+      expect(tripView("Iceland, renamed")).toBeInTheDocument();
+      expect(grid.reload).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
-    it("moves the gallery to the item's new trip when its own is gone, on the same item", async () => {
+    it("moves the grid and the gallery to the item's new trip when their own is gone, on the same item", async () => {
       await openIceland();
       mockApi.get.mockResolvedValue([regrouped, named]);
-      await act(async () => gallery.props!.onTimesChanged!({ tripId: "t1-new", itemId: "m1" }));
+      await act(async () => gallery.props!.onTimesChanged!({ tripId: "t1-new", itemId: CELL }));
 
       expect(gallery.props).toMatchObject({
         title: "Iceland 2024 (new)",
         params: { trip_id: "t1-new" },
         route: { tab: "trips", collectionId: "t1-new" },
-        initialItemId: "m1",
+        initialItemId: CELL,
       });
+      expect(grid.props!.params).toEqual({ trip_id: "t1-new", order: "asc" });
+      expect(tripView("Iceland 2024 (new)")).toBeInTheDocument();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       // The trip it now shows is the one marked when it closes.
-      act(() => gallery.props!.onClose());
+      act(() => gallery.props!.onClose(CELL));
+      await backToTrips();
       expect(readLastViewed(me.id, "trips")).toBe("t1-new");
     });
 
     it.each([
       ["the item is in no trip", null],
       ["the item's trip is not listed either", "t-unknown"],
-    ])("closes the gallery and says why when its trip is gone and %s", async (_name, tripId) => {
+    ])("closes the grid and the gallery and says why when their trip is gone and %s", async (_name, tripId) => {
       await openIceland();
       mockApi.get.mockResolvedValue([named]);
-      await act(async () => gallery.props!.onTimesChanged!({ tripId, itemId: "m1" }));
+      await act(async () => gallery.props!.onTimesChanged!({ tripId, itemId: CELL }));
 
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      expect(tripView()).not.toBeInTheDocument();
       expect(screen.getByRole("alert")).toHaveTextContent(
-        "The time change regrouped that trip, so its gallery closed. Its items are in the trips listed here."
+        "The time change regrouped that trip, so it closed. Its items are in the trips listed here."
       );
       expect(screen.getByText("Named trip")).toBeInTheDocument();
     });
 
-    it("leaves a gallery closed or moved on meanwhile alone", async () => {
+    it("leaves a grid closed or moved on meanwhile alone", async () => {
       await openIceland();
       const reload = deferredTrips();
       mockApi.get.mockReturnValue(reload.promise);
       const report = gallery.props!.onTimesChanged!;
-      act(() => report({ tripId: "t1-new", itemId: "m1" }));
-      act(() => gallery.props!.onClose());
-      await userEvent.click(screen.getByText("Tokyo Winter"));
+      act(() => report({ tripId: "t1-new", itemId: CELL }));
+      act(() => gallery.props!.onClose(CELL));
+      await backToTrips();
+      await openTrip("Tokyo Winter");
 
       await act(async () => reload.resolve([regrouped, sampleTrips[1]]));
-      expect(gallery.props!.params).toEqual({ trip_id: "t2" });
+      expect(grid.props!.params).toEqual({ trip_id: "t2", order: "asc" });
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
-    // The evidence view over the gallery holds the entry above the gallery's. Re-pointing the
-    // gallery rewrites only the current entry's URL, so back from the evidence view lands on an
-    // entry still naming the trip that is gone, until the history module writes the gallery's URL
-    // there again.
-    it("keeps a re-pointed gallery when back from a view over it lands on the old trip's entry", async () => {
+    it("moves the grid along though the gallery over it closed meanwhile", async () => {
+      await openIceland();
+      const reload = deferredTrips();
+      mockApi.get.mockReturnValue(reload.promise);
+      act(() => gallery.props!.onTimesChanged!({ tripId: "t1-new", itemId: CELL }));
+      act(() => gallery.props!.onClose(CELL));
+
+      await act(async () => reload.resolve([regrouped, sampleTrips[1]]));
+      expect(grid.props!.params).toEqual({ trip_id: "t1-new", order: "asc" });
+      expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+    });
+
+    // The evidence view over the gallery holds the entry above the gallery's. Re-pointing the grid
+    // and the gallery rewrites only the current entry's URL, so back from the evidence view lands on
+    // an entry still naming the trip that is gone, until the history module writes the gallery's
+    // URL there again; back from the gallery likewise lands on the grid's old entry.
+    it("keeps a re-pointed grid and gallery when back from a view over them lands on the old trip's entries", async () => {
       // Routes take UUIDs only.
       const OLD = "0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11";
       const NEW = "5d0c2a77-3e4b-4f1a-9c8d-6e2f1b0a9d33";
@@ -779,9 +992,9 @@ describe("TripsPage", () => {
       const here = () => window.location.pathname + window.location.search;
       gallery.ownsEntry = true;
       mockApi.get.mockResolvedValue([before, sampleTrips[1]]);
-      window.history.replaceState(null, "", `/trips/${OLD}?item=${ITEM}`);
+      openLink(`/trips/${OLD}?item=${ITEM}`);
       renderPage();
-      await screen.findByText("Auto trip", { selector: "h2" });
+      await screen.findByText("Auto trip", { selector: "article h2" });
       await settleHistory();
       expect(here()).toBe(`/trips/${OLD}?item=${ITEM}`);
       act(() => gallery.openNested!());
@@ -802,19 +1015,27 @@ describe("TripsPage", () => {
       await waitFor(() => expect(here()).toBe(`/trips/${NEW}?item=${ITEM}`));
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
-      // Back again closes the gallery itself, quietly.
+      // Back again closes the gallery itself, quietly, and the grid's entry gets its URL.
       await traverse(-1);
       await settleHistory();
       expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
+      expect(grid.props!.params).toEqual({ trip_id: NEW, order: "asc" });
+      await waitFor(() => expect(here()).toBe(`/trips/${NEW}`));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      await traverse(-1);
+      await settleHistory();
+      expect(tripView()).not.toBeInTheDocument();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
-    it("keeps the gallery as it is when the trips cannot be reloaded", async () => {
+    it("keeps the grid and the gallery as they are when the trips cannot be reloaded", async () => {
       vi.spyOn(console, "error").mockImplementation(() => {});
       await openIceland();
       mockApi.get.mockRejectedValue(new Error("offline"));
-      await act(async () => gallery.props!.onTimesChanged!({ tripId: "t1-new", itemId: "m1" }));
+      await act(async () => gallery.props!.onTimesChanged!({ tripId: "t1-new", itemId: CELL }));
       expect(gallery.props!.params).toEqual({ trip_id: "t1" });
+      expect(grid.props!.params).toEqual({ trip_id: "t1", order: "asc" });
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
   });
