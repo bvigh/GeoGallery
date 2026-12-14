@@ -69,8 +69,14 @@ function flatSlide(stage: HTMLElement, layer: HTMLDivElement, prepared: Prepared
   // here, the ones an earlier slide may have left included.
   el.className = FLAT_MEDIA_CLASS;
   el.style.transformOrigin = "0 0";
-  // Only a picture that moves gets a compositor layer of its own.
-  el.style.willChange = path !== null && path.length >= 2 ? "transform" : "";
+  // A moving video gets a compositor layer of its own; a photo never does. With will-change, Chromium
+  // rasters an <img> in tiles at a scale it keeps for a while and scales the tiles as it moves, and
+  // on some GPUs (an integrated Intel GPU on Linux at a fractional display scale) the joins between
+  // them showed as thin dark lines across the photo. Without it the photo is rastered again at every
+  // frame's scale, as sharp as a still <img>; measured headless, that cost raster time and dropped
+  // no frame on a GPU (docs/slideshow.md, Step 1). A video is drawn as one picture, with no tiles to
+  // show.
+  el.style.willChange = prepared.kind === "video" && path !== null && path.length >= 2 ? "transform" : "";
   layer.appendChild(el);
 
   const view: FlatView = { ...STILL_FLAT };

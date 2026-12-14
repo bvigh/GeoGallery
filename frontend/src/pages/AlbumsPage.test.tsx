@@ -10,7 +10,9 @@ import { AlbumsPage } from "@/pages/AlbumsPage";
 import { AuthContext } from "@/components/auth/AuthContext";
 import type * as Gallery from "@/components/MediaGalleryOverlay";
 import type * as Grid from "@/components/grid/MediaGrid";
-import type { Album, AlbumMember, CurrentUser, DirectoryUser, MediaItem } from "@/types";
+import type { SlideshowViewProps } from "@/components/slideshow/SlideshowView";
+import { SLIDESHOW_UNAVAILABLE } from "@/lib/slideshows";
+import type { Album, AlbumMember, CurrentUser, DirectoryUser, MediaItem, SavedSlideshow, SlideshowSummary } from "@/types";
 
 vi.mock("@/api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api/client")>();
@@ -27,6 +29,11 @@ vi.mock("@/api/client", async (importOriginal) => {
       removeAlbumMember: vi.fn(),
       removeFromAlbum: vi.fn(),
       listUsers: vi.fn(),
+      // The real slideshows dialog.
+      listSlideshows: vi.fn(),
+      deleteSlideshow: vi.fn(),
+      createSlideshow: vi.fn(),
+      get: vi.fn(),
     },
   };
 });
@@ -73,7 +80,25 @@ vi.mock("@/components/MediaGalleryOverlay", async () => {
   };
 });
 
+// The slideshow view loads, plays and edits on its own (SlideshowView.test.tsx): here it holds a
+// history entry with its URL, as the real one does, and the page decides its props.
+const slideshowView = vi.hoisted(() => ({ props: null as SlideshowViewProps | null }));
+vi.mock("@/components/slideshow/SlideshowView", async () => {
+  const { useCloseOnBack } = await import("@/lib/history");
+  return {
+    SlideshowView: (props: SlideshowViewProps) => {
+      slideshowView.props = props;
+      useCloseOnBack(props.onClose, true, props.url);
+      return <div role="dialog" aria-label="Slideshow view" data-testid="slideshow" />;
+    },
+  };
+});
+
 const mockApi = api as unknown as Record<
+  | "listSlideshows"
+  | "deleteSlideshow"
+  | "createSlideshow"
+  | "get"
   | "listMedia"
   | "listAlbums"
   | "createAlbum"
@@ -101,6 +126,7 @@ const owned: Album = {
   end_date: "2025-06-14T18:00:00Z",
   created_at: "2025-05-01T00:00:00Z",
   last_added_at: null,
+  slideshow_count: 2,
 };
 
 const shared: Album = {
@@ -133,6 +159,23 @@ const directory: DirectoryUser[] = [
   { id: "u-carol", display_name: null, email: "carol@example.test" },
   { id: "u-dave", display_name: "Dave", email: null },
 ];
+
+function slideshowSummary(fields: Partial<SlideshowSummary>): SlideshowSummary {
+  return {
+    id: "s1",
+    album_id: "a1",
+    name: "Summer",
+    owner_id: "u-me",
+    owner_name: "Me",
+    is_author: true,
+    can_delete: true,
+    entry_count: 3,
+    length_s: 15,
+    created_at: "2025-06-20T00:00:00Z",
+    updated_at: "2025-06-20T00:00:00Z",
+    ...fields,
+  };
+}
 
 function makeItem(id: string, ownerId: string): MediaItem {
   return {
@@ -225,6 +268,7 @@ describe("AlbumsPage", () => {
     gallery.props = null;
     gallery.ownsEntry = false;
     grid.props = null;
+    slideshowView.props = null;
     window.history.replaceState(null, "", "/albums");
     window.sessionStorage.clear();
     Element.prototype.scrollIntoView = scrollIntoView;
@@ -240,6 +284,8 @@ describe("AlbumsPage", () => {
     mockApi.removeFromAlbum.mockResolvedValue({ removed: 1 });
     mockApi.listUsers.mockResolvedValue(directory);
     mockApi.listMedia.mockResolvedValue([]);
+    mockApi.listSlideshows.mockResolvedValue([]);
+    mockApi.get.mockResolvedValue([]);
   });
 
   afterEach(async () => {
@@ -644,6 +690,207 @@ describe("AlbumsPage", () => {
     });
   });
 
+  describe("slideshows", () => {
+    const ALBUM = "0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11";
+    const SHOW = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
+    const linked: Album = { ...owned, id: ALBUM, name: "Linked", slideshow_count: 1 };
+    const summer = slideshowSummary({ id: SHOW, album_id: ALBUM });
+    const here = () => window.location.pathname + window.location.search;
+    const depth = () => (window.history.state as Record<string, unknown> | null)?.[BACK_DEPTH_KEY] ?? 0;
+    const slideshowsButton = (album: Album) => screen.getByRole("button", { name: new RegExp(`^Slideshows \\(\\d+\\) of ${album.name}$`) });
+
+    beforeEach(() => {
+      mockApi.listAlbums.mockResolvedValue([linked, shared]);
+      mockApi.listSlideshows.mockResolvedValue([summer]);
+    });
+
+    async function openList(album: Album) {
+      await userEvent.click(await screen.findByRole("button", { name: new RegExp(`^Slideshows \\(\\d+\\) of ${album.name}$`) }));
+      return screen.findByRole("dialog", { name: `Slideshows of "${album.name}"` });
+    }
+
+    it("counts each album's slideshows on its card, 0 from a backend that sends no count, finger-sized", async () => {
+      renderPage();
+      await screen.findByRole("button", { name: linked.name });
+      expect(within(card("Linked")).getByRole("button", { name: "Slideshows (1) of Linked" })).toHaveTextContent("Slideshows (1)");
+      expect(within(card("Family")).getByRole("button", { name: "Slideshows (0) of Family" })).toHaveClass(
+        "touch:min-h-11",
+        "touch:min-w-11",
+      );
+    });
+
+    it("lists an album's slideshows without opening its grid", async () => {
+      renderPage();
+      const dialog = await openList(linked);
+      expect(await within(dialog).findByText("Summer")).toBeInTheDocument();
+      expect(mockApi.listSlideshows).toHaveBeenCalledWith(ALBUM, expect.any(AbortSignal));
+      expect(albumView("Linked")).not.toBeInTheDocument();
+    });
+
+    it("plays one from the list, over the page, and gives the focus back to the card's button when it closes", async () => {
+      renderPage();
+      const dialog = await openList(linked);
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Play Summer" }));
+
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: 'Slideshows of "Linked"' })).not.toBeInTheDocument());
+      expect(screen.getByTestId("slideshow")).toBeInTheDocument();
+      expect(slideshowView.props).toMatchObject({
+        albumId: ALBUM,
+        slideshowId: SHOW,
+        edit: false,
+        url: `/albums/${ALBUM}/slideshows/${SHOW}`,
+        currentUserId: me.id,
+      });
+      expect(albumView("Linked")).not.toBeInTheDocument();
+      await settleHistory();
+      expect(here()).toBe(`/albums/${ALBUM}/slideshows/${SHOW}`);
+      expect(depth()).toBe(1);
+      expect(mockApi.listAlbums).toHaveBeenCalledTimes(1);
+
+      act(() => slideshowView.props!.onClose());
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      await waitFor(() => expect(slideshowsButton(linked)).toHaveFocus());
+      // The counts may have changed.
+      await waitFor(() => expect(mockApi.listAlbums).toHaveBeenCalledTimes(2));
+      await settleHistory();
+      expect(here()).toBe("/albums");
+      expect(depth()).toBe(0);
+    });
+
+    it("opens the author's slideshow in the editor from the list, on its edit URL", async () => {
+      renderPage();
+      const dialog = await openList(linked);
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Edit Summer" }));
+      expect(slideshowView.props).toMatchObject({ edit: true, url: `/albums/${ALBUM}/slideshows/${SHOW}/edit` });
+    });
+
+    it("opens a slideshow made from the list in the editor, and reloads the albums for its count", async () => {
+      const made = { ...summer, id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", name: "Linked" } as SavedSlideshow;
+      mockApi.createSlideshow.mockResolvedValue(made);
+      renderPage();
+      const dialog = await openList(linked);
+      await userEvent.click(within(dialog).getByRole("button", { name: "New slideshow…" }));
+      const make = await screen.findByRole("dialog", { name: "New slideshow" });
+      await userEvent.click(within(make).getByRole("button", { name: "Make slideshow" }));
+
+      expect(mockApi.createSlideshow).toHaveBeenCalledWith(ALBUM, { name: "Linked" });
+      expect(await screen.findByTestId("slideshow")).toBeInTheDocument();
+      expect(slideshowView.props).toMatchObject({ albumId: ALBUM, slideshowId: made.id, edit: true });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: /Slideshows of|New slideshow/ })).not.toBeInTheDocument());
+      expect(mockApi.listAlbums).toHaveBeenCalledTimes(2);
+    });
+
+    it("opens nothing over what the user went on to when a slideshow is made after its list closed, and says where it is", async () => {
+      let finish!: (show: SavedSlideshow) => void;
+      mockApi.createSlideshow.mockReturnValue(new Promise<SavedSlideshow>((r) => (finish = r)));
+      renderPage();
+      const dialog = await openList(linked);
+      await userEvent.click(within(dialog).getByRole("button", { name: "New slideshow…" }));
+      const make = await screen.findByRole("dialog", { name: "New slideshow" });
+      await userEvent.click(within(make).getByRole("button", { name: "Make slideshow" }));
+      // Both dialogs closed while it is made, and the album's grid opened.
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "New slideshow" })).not.toBeInTheDocument());
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await openAlbum(linked);
+
+      const made = { ...summer, id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", name: "Trip show", album_name: "Linked" } as SavedSlideshow;
+      await act(async () => finish(made));
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      expect(slideshowView.props).toBeNull();
+      expect(albumView("Linked")).toHaveAttribute("aria-modal", "true");
+      // Counted all the same: the albums are loaded again for the card's count.
+      await waitFor(() => expect(mockApi.listAlbums).toHaveBeenCalledTimes(2));
+
+      await backToAlbums();
+      expect(screen.getByRole("status")).toHaveTextContent(
+        'Made the slideshow "Trip show" in "Linked". Find it under the album\'s Slideshows.',
+      );
+      // Said until a list is opened again.
+      await openList(linked);
+      expect(screen.queryByText(/Made the slideshow/)).not.toBeInTheDocument();
+    });
+
+    it("gives the focus back to the card's button when the list closes", async () => {
+      renderPage();
+      await openList(linked);
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await waitFor(() => expect(slideshowsButton(linked)).toHaveFocus());
+    });
+
+    it("closes the view and says why when the slideshow cannot be opened", async () => {
+      renderPage();
+      const dialog = await openList(linked);
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Play Summer" }));
+      act(() => slideshowView.props!.onUnavailable(SLIDESHOW_UNAVAILABLE));
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      expect(screen.getByText(SLIDESHOW_UNAVAILABLE)).toBeInTheDocument();
+    });
+
+    describe("from the URL", () => {
+      it("plays the slideshow at once, before the list is in, above the page's entry, and back returns to the albums", async () => {
+        mockApi.listAlbums.mockReturnValue(new Promise(() => {}));
+        openLink(`/albums/${ALBUM}/slideshows/${SHOW}`);
+        renderPage();
+        expect(screen.getByTestId("slideshow")).toBeInTheDocument();
+        expect(slideshowView.props).toMatchObject({
+          albumId: ALBUM,
+          slideshowId: SHOW,
+          edit: false,
+          url: `/albums/${ALBUM}/slideshows/${SHOW}`,
+        });
+        // Not the album's grid: the slideshow opens over the page alone.
+        expect(albumView("Album")).not.toBeInTheDocument();
+        expect(grid.props).toBeNull();
+        await settleHistory();
+        expect(depth()).toBe(1);
+
+        await traverse(-1);
+        await settleHistory();
+        expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+        expect(here()).toBe("/albums");
+        expect(depth()).toBe(0);
+      });
+
+      it("opens the editor from its link", async () => {
+        openLink(`/albums/${ALBUM}/slideshows/${SHOW}/edit`);
+        renderPage();
+        expect(slideshowView.props).toMatchObject({ edit: true, url: `/albums/${ALBUM}/slideshows/${SHOW}/edit` });
+        await settleHistory();
+        expect(depth()).toBe(1);
+        expect(here()).toBe(`/albums/${ALBUM}/slideshows/${SHOW}/edit`);
+      });
+
+      it("plays it again when forward lands on its entry", async () => {
+        renderPage();
+        await screen.findByRole("button", { name: linked.name });
+        window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/albums/${ALBUM}/slideshows/${SHOW}`);
+        await traverse(-1);
+        expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+        await traverse(1);
+        expect(screen.getByTestId("slideshow")).toBeInTheDocument();
+        expect(slideshowView.props).toMatchObject({ albumId: ALBUM, slideshowId: SHOW, edit: false });
+        await settleHistory();
+        expect(depth()).toBe(1);
+        expect(here()).toBe(`/albums/${ALBUM}/slideshows/${SHOW}`);
+      });
+
+      it("closes and says why when it is not available, without moving the focus", async () => {
+        openLink(`/albums/${ALBUM}/slideshows/${SHOW}`);
+        renderPage();
+        await screen.findByRole("button", { name: linked.name });
+        act(() => slideshowView.props!.onUnavailable(SLIDESHOW_UNAVAILABLE));
+        expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+        expect(screen.getByText(SLIDESHOW_UNAVAILABLE)).toBeInTheDocument();
+        await settleHistory();
+        expect(here()).toBe("/albums");
+        expect(document.activeElement).toBe(document.body);
+      });
+    });
+  });
+
   it("removes an item from the album and refreshes the counts", async () => {
     renderPage();
     await openAlbum(owned);
@@ -814,8 +1061,13 @@ describe("AlbumsPage", () => {
       ).toBeInTheDocument();
     });
 
-    it("lets the owner remove a member after a confirm", async () => {
+    it("lets the owner remove a member after a confirm that counts the member's items and slideshows", async () => {
       const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+      mockApi.listMedia.mockResolvedValue([makeItem("m1", "u-bob"), makeItem("m2", "u-me"), makeItem("m3", "u-bob")]);
+      mockApi.listSlideshows.mockResolvedValue([
+        slideshowSummary({ id: "s1", owner_id: "u-bob" }),
+        slideshowSummary({ id: "s2", owner_id: "u-me" }),
+      ]);
       renderPage();
       const dialog = await openMembers(owned);
       const remove = await within(dialog).findByRole("button", { name: "Remove Bob" });
@@ -823,18 +1075,54 @@ describe("AlbumsPage", () => {
       expect(within(dialog).queryByRole("button", { name: "Remove Me" })).not.toBeInTheDocument();
 
       await userEvent.click(remove);
+      await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+      expect(mockApi.listMedia).toHaveBeenCalledWith({ album_id: owned.id });
+      expect(mockApi.listSlideshows).toHaveBeenCalledWith(owned.id);
+      expect(confirmSpy).toHaveBeenLastCalledWith(
+        'Remove Bob from "Iceland 2025"? Bob\'s 2 items and 1 slideshow leave the album, and Bob loses access to it.'
+      );
       expect(mockApi.removeAlbumMember).not.toHaveBeenCalled();
-      expect(confirmSpy.mock.calls[0][0]).toContain("Their items will be removed from the album");
+      // Cancelling keeps the member and lets the button be pressed again.
+      await waitFor(() => expect(remove).toBeEnabled());
 
       mockApi.listAlbumMembers.mockResolvedValue(ownedMembers.filter((m) => m.user_id !== "u-bob"));
       await userEvent.click(remove);
-      expect(mockApi.removeAlbumMember).toHaveBeenCalledWith(owned.id, "u-bob");
+      await waitFor(() => expect(mockApi.removeAlbumMember).toHaveBeenCalledWith(owned.id, "u-bob"));
       const list = within(dialog).getByRole("list", { name: "Members" });
       await waitFor(() => expect(within(list).queryByText("Bob")).not.toBeInTheDocument());
       // Bob can be added again.
       const users = within(dialog).getByRole("list", { name: "Users to add" });
       expect(within(users).getByRole("button", { name: "Add Bob" })).toBeInTheDocument();
       expect(mockApi.listAlbums).toHaveBeenCalledTimes(2);
+    });
+
+    it("words the remove confirm without numbers when the counts fail", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+      mockApi.listMedia.mockRejectedValue(new Error("boom"));
+      mockApi.listSlideshows.mockRejectedValue(new Error("boom"));
+      renderPage();
+      const dialog = await openMembers(owned);
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Remove Bob" }));
+      await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+      expect(confirmSpy).toHaveBeenCalledWith(
+        'Remove Bob from "Iceland 2025"? Bob\'s items and slideshows leave the album, and Bob loses access to it.'
+      );
+      expect(mockApi.removeAlbumMember).not.toHaveBeenCalled();
+    });
+
+    it("does not ask to remove a member once the dialog was closed while counting", async () => {
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+      let resolveCount!: (items: MediaItem[]) => void;
+      mockApi.listMedia.mockReturnValue(new Promise<MediaItem[]>((r) => (resolveCount = r)));
+      renderPage();
+      const dialog = await openMembers(owned);
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Remove Bob" }));
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await act(async () => resolveCount([makeItem("m1", "u-bob")]));
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(mockApi.removeAlbumMember).not.toHaveBeenCalled();
     });
 
     it("gives a member a read-only list and a leave button, without the user list", async () => {
@@ -856,18 +1144,25 @@ describe("AlbumsPage", () => {
       expect(within(dialog).queryByRole("button", { name: "Leave album" })).not.toBeInTheDocument();
     });
 
-    it("leaves after a confirm that counts the caller's own items, then closes and refreshes", async () => {
+    it("leaves after a confirm that counts the caller's own items and slideshows, then closes and refreshes", async () => {
       const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
       mockApi.listMedia.mockResolvedValue([makeItem("m1", "u-me"), makeItem("m2", "u-me")]);
+      mockApi.listSlideshows.mockResolvedValue([
+        slideshowSummary({ id: "s1", owner_id: "u-me" }),
+        slideshowSummary({ id: "s2", owner_id: "u-bob" }),
+        slideshowSummary({ id: "s3", owner_id: "u-me" }),
+      ]);
       renderPage();
       const dialog = await openMembers(shared);
 
       mockApi.listAlbums.mockResolvedValue([owned]);
       await userEvent.click(await within(dialog).findByRole("button", { name: "Leave album" }));
 
+      await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
       expect(mockApi.listMedia).toHaveBeenCalledWith({ album_id: shared.id, owner: "mine" });
+      expect(mockApi.listSlideshows).toHaveBeenCalledWith(shared.id);
       expect(confirmSpy).toHaveBeenCalledWith(
-        'Leave "Family"? Your 2 items will be removed from the album, and you will lose access to it.'
+        'Leave "Family"? Your 2 items and 2 slideshows will be removed from the album, and you will lose access to it.'
       );
       expect(mockApi.removeAlbumMember).toHaveBeenCalledWith(shared.id, me.id);
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -877,7 +1172,7 @@ describe("AlbumsPage", () => {
 
     // listMedia pages through the whole album (client.test.ts); the count is what it resolves to.
     it.each([
-      ["a thousand items", () => Promise.resolve(Array.from({ length: 1000 }, (_, i) => makeItem(`m${i}`, "u-me"))), "Your 1000 items will be removed"],
+      ["a thousand items", () => Promise.resolve(Array.from({ length: 1000 }, (_, i) => makeItem(`m${i}`, "u-me"))), "Your 1,000 items will be removed"],
       ["no own items", () => Promise.resolve([]), "You will lose access to its items."],
       ["a failed count", () => Promise.reject(new Error("boom")), "Your items will be removed"],
     ])("words the leave confirm for %s", async (_name, items, text) => {
@@ -893,6 +1188,20 @@ describe("AlbumsPage", () => {
       // Cancelling keeps the membership and the dialog.
       expect(mockApi.removeAlbumMember).not.toHaveBeenCalled();
       await waitFor(() => expect(within(dialog).getByRole("button", { name: "Leave album" })).toBeEnabled());
+    });
+
+    it("words the leave confirm without the slideshows' number when they cannot be counted", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+      mockApi.listMedia.mockResolvedValue([makeItem("m1", "u-me")]);
+      mockApi.listSlideshows.mockRejectedValue(new Error("boom"));
+      renderPage();
+      const dialog = await openMembers(shared);
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Leave album" }));
+      await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+      expect(confirmSpy).toHaveBeenCalledWith(
+        'Leave "Family"? Your 1 item and slideshows will be removed from the album, and you will lose access to it.'
+      );
     });
 
     it("does not ask to leave once the dialog was closed while counting", async () => {

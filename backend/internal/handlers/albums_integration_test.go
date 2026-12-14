@@ -156,7 +156,7 @@ func TestAlbums_CreateAndList(t *testing.T) {
 	rec := do(t, f.api, f.userB, http.MethodPost, "/api/albums", `{"name":"  Iceland 2025 \n"}`)
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	assert.Equal(t, []string{"created_at", "end_date", "id", "is_owner", "last_added_at", "media_count",
-		"member_count", "name", "owner_id", "owner_name", "start_date"}, jsonKeys(t, rec.Body.Bytes()))
+		"member_count", "name", "owner_id", "owner_name", "slideshow_count", "start_date"}, jsonKeys(t, rec.Body.Bytes()))
 	var created albumItem
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
 	assert.WithinDuration(t, time.Now(), created.CreatedAt, time.Minute)

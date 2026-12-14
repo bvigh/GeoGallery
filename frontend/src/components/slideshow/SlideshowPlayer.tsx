@@ -43,6 +43,9 @@ export interface SlideshowPlayerProps {
   currentUserId: string;
   // Closed by its button, Escape or the back gesture. index: the entry the show was on.
   onClose: (index: number) => void;
+  // The show's own URL, shown by its history entry: a saved slideshow's (routes.ts'
+  // slideshowRoute). Left out, the entry keeps the URL of what is under the show (a gallery's).
+  url?: string | null;
 }
 
 // Whether the viewer asked their system for less motion.
@@ -76,6 +79,7 @@ export function SlideshowPlayer({
   startIndex = 0,
   currentUserId,
   onClose,
+  url = null,
 }: SlideshowPlayerProps) {
   const startMuted = useVideosStartMuted();
   // The show as the player was opened with it. Read once: a host that renders again with another
@@ -230,8 +234,9 @@ export function SlideshowPlayer({
     // The show is fixed for the player's life: `show` never changes.
   }, [show]);
 
-  // An entry of its own without a URL: the page's URL stays, and back closes only the show.
-  useCloseOnBack(close);
+  // An entry of its own, so back closes only the show. A gallery's show has no URL, and the
+  // gallery's stays; a saved slideshow shows its own.
+  useCloseOnBack(close, true, url);
 
   // ── Keys ───────────────────────────────────────────────────────────────────
 

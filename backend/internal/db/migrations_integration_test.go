@@ -989,3 +989,67 @@ func TestMigration000018_MediaDerivatives(t *testing.T) {
 	migrateTo(t, m, 18)
 	assertTables()
 }
+
+// Migration 19 adds the saved slideshows to existing albums without touching them, and its down
+// drops the tables with a populated slideshow in them, leaving the album as it was.
+func TestMigration000019_Slideshows(t *testing.T) {
+	dsn := testdb.NewEmpty(t)
+	m := newMigrator(t, dsn)
+	migrateTo(t, m, 6)
+	seedLegacyData(t, dsn)
+	migrateTo(t, m, 18)
+	seedLegacyAlbum(t, dsn)
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		assert.False(t, tableExists(ctx, t, conn, "slideshows"))
+		assert.False(t, tableExists(ctx, t, conn, "slideshow_entries"))
+	})
+
+	assertSlideshows := func() {
+		withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+			assert.True(t, tableExists(ctx, t, conn, "slideshows"))
+			assert.True(t, tableExists(ctx, t, conn, "slideshow_entries"))
+			for _, c := range []struct{ table, name string }{
+				{"slideshows", "slideshows_id_album_id_key"},
+				{"slideshows", "slideshows_album_id_owner_id_fkey"},
+				{"slideshow_entries", "slideshow_entries_pkey"},
+				{"slideshow_entries", "slideshow_entries_slideshow_id_album_id_fkey"},
+				{"slideshow_entries", "slideshow_entries_album_id_media_id_fkey"},
+			} {
+				assert.True(t, constraintExists(ctx, t, conn, c.table, c.name), "%s.%s", c.table, c.name)
+			}
+			var n int
+			require.NoError(t, conn.QueryRow(ctx,
+				`SELECT (SELECT count(*) FROM slideshows) + (SELECT count(*) FROM slideshow_entries)`).Scan(&n))
+			assert.Zero(t, n, "no slideshow for the existing albums")
+
+			// A slideshow of the existing album, holding its item.
+			var albumID, mediaID, showID string
+			require.NoError(t, conn.QueryRow(ctx, `SELECT album_id::text, media_id::text FROM album_media`).
+				Scan(&albumID, &mediaID))
+			require.NoError(t, conn.QueryRow(ctx,
+				`INSERT INTO slideshows (album_id, owner_id, name) VALUES ($1, $2, 'Family') RETURNING id::text`,
+				albumID, legacyOwnerID).Scan(&showID))
+			_, err := conn.Exec(ctx, `
+				INSERT INTO slideshow_entries (slideshow_id, position, album_id, media_id, duration_s, motion)
+				VALUES ($1, 0, $2, $3, 3, '[{"t":0,"x":0.5,"y":0.5,"zoom":1}]'), ($1, 1, $2, $3, NULL, NULL)`,
+				showID, albumID, mediaID)
+			require.NoError(t, err)
+		})
+	}
+
+	migrateTo(t, m, 19)
+	assertSlideshows()
+
+	migrateTo(t, m, 18)
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		assert.False(t, tableExists(ctx, t, conn, "slideshows"))
+		assert.False(t, tableExists(ctx, t, conn, "slideshow_entries"))
+		var n int
+		require.NoError(t, conn.QueryRow(ctx,
+			`SELECT (SELECT count(*) FROM albums) + (SELECT count(*) FROM album_media) + (SELECT count(*) FROM media)`).Scan(&n))
+		assert.Equal(t, 3, n, "the album, its item and the media row stay")
+	})
+
+	migrateTo(t, m, 19)
+	assertSlideshows()
+}

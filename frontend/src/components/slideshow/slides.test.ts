@@ -208,7 +208,32 @@ describe("createSlide", () => {
       expect(into.img.style.transform).toBe(IDENTITY);
       into.slide.frame(1, 16);
       expect(into.img.style.transform).toMatch(/scale\(1\.12\)$/);
-      expect(into.img.style.willChange).toBe("transform");
+    });
+
+    // With will-change, Chromium scaled the <img>'s raster tiles as it moved, and on some GPUs
+    // their joins showed as lines across the photo (docs/slideshow.md, Step 1).
+    it("never asks for a layer of its own, however it moves, and drops one left on its <img>", () => {
+      const path: FlatKeyframe[] = [
+        { t: 0, x: 0.5, y: 0.5, zoom: 1 },
+        { t: 1, x: 0.25, y: 0.75, zoom: 4 },
+      ];
+      const cases = [
+        photoSlide({ index: 0 }),
+        photoSlide({ index: 3 }),
+        photoSlide({ reducedMotion: true }, makeEntry("a", {}, { motion: path })),
+        photoSlide({ settings: { ...GALLERY_SETTINGS, auto_motion: false } }),
+      ];
+      for (const { img, slide } of cases) {
+        for (const t of [0, 0.5, 1]) slide.frame(t, 16);
+        expect(img.style.transform).not.toBe("");
+        expect(img.style.willChange).toBe("");
+      }
+
+      const left = image();
+      left.style.willChange = "transform";
+      const { slide } = photoSlide({ index: 0 }, makeEntry("a"), left);
+      slide.frame(0.5, 16);
+      expect(left.style.willChange).toBe("");
     });
 
     it("writes a still's transform once, however many frames it is drawn for", () => {

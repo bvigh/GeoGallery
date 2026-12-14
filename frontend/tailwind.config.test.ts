@@ -5,6 +5,7 @@ import postcss from "postcss";
 import tailwindcss from "tailwindcss";
 import { describe, expect, it } from "vitest";
 import config from "./tailwind.config.js";
+import { SPHERE_STAGE } from "./src/components/slideshow/editor/stage";
 
 const indexCss = fileURLToPath(new URL("./src/index.css", import.meta.url));
 
@@ -76,5 +77,38 @@ describe("overflow-clip-safe", () => {
   it("declares overflow: hidden before overflow: clip", async () => {
     const css = await build("overflow-clip-safe");
     expect(css).toMatch(/\.overflow-clip-safe \{\s*overflow: hidden;\s*overflow: clip;?\s*\}/);
+  });
+});
+
+describe("the slideshow editor's 360° stage on a phone", () => {
+  // The touch-action each rule for the sphere's canvas sets, in stylesheet order (a later rule wins
+  // where both apply), with the media query it sits in ("" for none).
+  function canvasRules(css: string): { media: string; value: string }[] {
+    const rules: { media: string; value: string }[] = [];
+    let media = "";
+    for (const line of css.split("\n")) {
+      const opened = /^@media (.*) \{$/.exec(line);
+      if (opened) media = opened[1];
+      else if (line === "}") media = "";
+      if (/ canvas \{$/.test(line)) rules.push({ media, value: "" });
+      const value = /^\s*touch-action: (.*);$/.exec(line);
+      if (value && rules.length > 0 && rules[rules.length - 1].value === "") rules[rules.length - 1].value = value[1];
+    }
+    return rules;
+  }
+
+  // OrbitControls writes touch-action: none on the canvas itself, inline: only an !important rule
+  // wins over it, and only one on the canvas counts (an ancestor's touch-action narrows the
+  // canvas's, never widens it).
+  it("lets a vertical swipe on the sphere scroll the column wherever it scrolls, and keeps every touch from sm on", async () => {
+    const css = await build(SPHERE_STAGE);
+    expect(canvasRules(css)).toEqual([
+      // A phone held upright: the column scrolls.
+      { media: "", value: "pan-y !important" },
+      // From sm on the stage sits beside the panel, and nothing around it scrolls.
+      { media: "(min-width: 640px)", value: "none !important" },
+      // A phone held sideways (wider than sm) stacks again, in a scrolling column; after sm, so it wins.
+      { media: config.theme.extend.screens.short.raw, value: "pan-y !important" },
+    ]);
   });
 });

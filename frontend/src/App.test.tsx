@@ -31,8 +31,8 @@ vi.mock("@/pages/MapPage", async () => {
 });
 vi.mock("@/pages/LibraryPage", () => ({ LibraryPage: () => <div data-testid="library-page" /> }));
 vi.mock("@/pages/TripsPage", () => ({ TripsPage: () => null }));
-// As the real page, it opens the album's grid and the gallery over it that the URL names, when it
-// mounts, each a view with a URL of its own.
+// As the real page, it opens the album's grid and the gallery over it that the URL names, or the
+// saved slideshow, when it mounts, each a view with a URL of its own.
 vi.mock("@/pages/AlbumsPage", async () => {
   const { useState } = await import("react");
   const { useCloseOnBack } = await import("@/lib/history");
@@ -46,6 +46,7 @@ vi.mock("@/pages/AlbumsPage", async () => {
       const [route] = useState(currentRoute);
       const [grid, setGrid] = useState(route.collectionId !== null);
       const [gallery, setGallery] = useState(route.itemId !== null);
+      const [slideshow, setSlideshow] = useState(route.tab === "albums" && !!route.slideshow);
       return (
         <div data-testid="albums-page">
           {grid && (
@@ -59,6 +60,7 @@ vi.mock("@/pages/AlbumsPage", async () => {
             />
           )}
           {grid && gallery && <View name="album-gallery" url={routeUrl(route)} onClose={() => setGallery(false)} />}
+          {slideshow && <View name="album-slideshow" url={routeUrl(route)} onClose={() => setSlideshow(false)} />}
         </div>
       );
     },
@@ -87,6 +89,7 @@ beforeEach(() => {
 
 const ALBUM = "0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11";
 const ITEM = "7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
+const SHOW = "5a4e3d2c-1b0a-4f9e-8d7c-6b5a4f3e2d1c";
 
 function currentTab(): string[] {
   return within(screen.getByRole("navigation"))
@@ -399,6 +402,43 @@ describe("App URL", () => {
     expect(url()).toBe("/game");
     expect(depth()).toBe(0);
     expect(currentTab()).toEqual(["Game"]);
+  });
+
+  // The Albums page then opens the slideshow on that entry, alone over the page: back returns to the
+  // album list, not to the album's grid.
+  it.each([
+    ["played", `/albums/${ALBUM}/slideshows/${SHOW}`],
+    ["in its editor", `/albums/${ALBUM}/slideshows/${SHOW}/edit`],
+  ])("puts a saved slideshow %s from a link on an entry of its own above the Albums tab's", async (_name, link) => {
+    window.history.replaceState(null, "", link);
+    render(<App />);
+    await screen.findByRole("navigation");
+    expect(currentTab()).toEqual(["Albums"]);
+    expect(url()).toBe(link);
+    expect(depth()).toBe(1);
+    expect(screen.getByTestId("album-slideshow")).toBeInTheDocument();
+    expect(screen.queryByTestId("album-grid")).not.toBeInTheDocument();
+
+    await back();
+    expect(screen.queryByTestId("album-slideshow")).not.toBeInTheDocument();
+    expect(url()).toBe("/albums");
+    expect(depth()).toBe(0);
+    expect(currentTab()).toEqual(["Albums"]);
+  });
+
+  it("keeps the entry a reload finds under a saved slideshow's", async () => {
+    window.history.replaceState(null, "", "/albums");
+    window.history.pushState({ [BACK_DEPTH_KEY]: 1 }, "", `/albums/${ALBUM}/slideshows/${SHOW}/edit`);
+    const length = window.history.length;
+    render(<App />);
+    await screen.findByRole("navigation");
+    expect(window.history.length).toBe(length);
+    expect(url()).toBe(`/albums/${ALBUM}/slideshows/${SHOW}/edit`);
+    expect(depth()).toBe(1);
+    expect(screen.getByTestId("album-slideshow")).toBeInTheDocument();
+    await back();
+    expect(url()).toBe("/albums");
+    expect(depth()).toBe(0);
   });
 
   it("keeps the entries a reload finds under a gallery's and its grid's", async () => {

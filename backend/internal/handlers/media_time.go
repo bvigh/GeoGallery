@@ -503,12 +503,16 @@ func writeTimeEditJSON(w http.ResponseWriter, v any) {
 	}
 }
 
-// timeChangeAttempts is how often a capture time change runs its transaction, from Begin, while
-// Postgres aborts it as a deadlock victim (SQLSTATE 40P01). Both routes take the owner's lock
-// first (lockOwnerRow), so two time changes of one owner never deadlock; trip detection after a
-// concurrent upload (auto_detect_trips) does not take it, and rewrites the owner's media in its own
-// order. Nothing is committed before Commit, so a retry applies the change once.
-const timeChangeAttempts = 3
+// deadlockAttempts is how often retryOnDeadlock runs its attempt while Postgres aborts it as a
+// deadlock victim (SQLSTATE 40P01). An aborted attempt committed nothing, so a retry applies the
+// change once.
+//
+// A capture time change runs its whole transaction again, from Begin. Both routes take the owner's
+// lock first (lockOwnerRow), so two time changes of one owner never deadlock; trip detection after
+// a concurrent upload (auto_detect_trips) does not take it, and rewrites the owner's media in its
+// own order. The album routes that take rows out of an album run their one statement again
+// (AlbumHandler.execRemoval), and so does a slideshow's delete (SlideshowHandler.Delete).
+const deadlockAttempts = 3
 
 // pgDeadlockDetected is the SQLSTATE of a transaction Postgres aborted to break a deadlock.
 const pgDeadlockDetected = "40P01"
@@ -519,14 +523,15 @@ func isDeadlock(err error) bool {
 }
 
 // retryOnDeadlock runs attempt, again while it fails as a deadlock victim, at most
-// timeChangeAttempts times in all, and returns the last attempt's result.
+// deadlockAttempts times in all, and returns the last attempt's result. what names the attempt in
+// the log, with its area ("media: set taken_at").
 func retryOnDeadlock[T any](what string, attempt func() (T, error)) (T, error) {
 	for n := 1; ; n++ {
 		out, err := attempt()
-		if err == nil || n >= timeChangeAttempts || !isDeadlock(err) {
+		if err == nil || n >= deadlockAttempts || !isDeadlock(err) {
 			return out, err
 		}
-		slog.Warn("media: "+what+" aborted as a deadlock victim, running it again", "attempt", n, "err", err)
+		slog.Warn(what+" aborted as a deadlock victim, running it again", "attempt", n, "err", err)
 	}
 }
 
@@ -591,7 +596,7 @@ func (h *MediaHandler) SetTakenAt(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
-	res, err := retryOnDeadlock("set taken_at", func() (setTakenAtResult, error) {
+	res, err := retryOnDeadlock("media: set taken_at", func() (setTakenAtResult, error) {
 		return h.setTakenAtTx(ctx, ownerID, id, v)
 	})
 	if err != nil {
@@ -710,7 +715,7 @@ func (h *MediaHandler) ShiftTimes(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
-	res, err := retryOnDeadlock("shift times", func() (shiftTimesResult, error) {
+	res, err := retryOnDeadlock("media: shift times", func() (shiftTimesResult, error) {
 		return h.shiftTimesTx(ctx, ownerID, v)
 	})
 	if err != nil {

@@ -17,14 +17,17 @@ export function videoDecodeFailed(video: HTMLVideoElement): boolean {
 }
 
 // Checks a <video> as it loads and plays. The result belongs to one src, so the next item starts
-// unflagged.
+// unflagged. handlers: for a <video> React renders. check: for an element kept out of the
+// document (a 360° video's, the texture of a sphere), from its own listeners.
 export function useVideoDecodeCheck(src: string) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const check = (e: SyntheticEvent<HTMLVideoElement>) => {
-    if (videoDecodeFailed(e.currentTarget)) setFailedSrc(src);
+  const check = (video: HTMLVideoElement) => {
+    if (videoDecodeFailed(video)) setFailedSrc(src);
   };
+  const onEvent = (e: SyntheticEvent<HTMLVideoElement>) => check(e.currentTarget);
   return {
     unsupported: failedSrc === src,
-    handlers: { onLoadedData: check, onTimeUpdate: check, onError: check },
+    handlers: { onLoadedData: onEvent, onTimeUpdate: onEvent, onError: onEvent },
+    check,
   };
 }
