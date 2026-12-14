@@ -160,6 +160,8 @@ interface OpenOptions {
   // The Video sound setting: whether videos start muted.
   startMuted?: boolean;
   title?: string;
+  // The show's own URL (a saved slideshow's).
+  url?: string | null;
   // Rendered beside the player.
   beside?: ReactNode;
 }
@@ -176,6 +178,7 @@ function mount(entries: SlideshowEntry[], o: OpenOptions = {}) {
         startIndex={o.startIndex}
         currentUserId="me"
         onClose={onClose}
+        url={o.url}
       />
       {o.beside}
     </>,
@@ -1271,6 +1274,27 @@ describe("SlideshowPlayer", () => {
       await settleHistory();
       expect(depth()).toBe(before);
       expect(location()).toBe("/trips/t1?item=a");
+    });
+
+    // A saved slideshow (#103): a reload or a copied link opens it again.
+    it("shows its own URL on its entry when given one, and gives the page's back when it closes", async () => {
+      await settleHistory();
+      window.history.replaceState(null, "", "/albums");
+      const before = depth();
+      const show = "/albums/0b6f3c1e-5d1a-4c47-9a8e-2f0d7b9c4e11/slideshows/7c2e9d40-1b3a-4f6e-8d5c-a9e1f0b2c3d4";
+      const { unmount } = await open(photos("a", "b"), { url: show });
+      await settleHistory();
+      expect(depth()).toBe(before + 1);
+      expect(location()).toBe(show);
+
+      press("ArrowRight");
+      await settleHistory();
+      expect(location()).toBe(show);
+
+      unmount();
+      await settleHistory();
+      expect(depth()).toBe(before);
+      expect(location()).toBe("/albums");
     });
 
     it("closes on back, with the entry it was on", async () => {

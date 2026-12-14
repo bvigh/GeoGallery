@@ -71,6 +71,8 @@ export interface Album {
   created_at: string;
   // When the caller last added one of their items; null when none of them is in the album.
   last_added_at: string | null;
+  // How many slideshows the album holds (#103). Older backends omit it.
+  slideshow_count?: number;
 }
 
 export interface AlbumMember {
@@ -774,4 +776,89 @@ export interface SlideshowSettings {
   auto_motion: boolean;
   video_sound: boolean;
   trail: boolean; // the corner map's line
+}
+
+// ── Saved slideshows (#103; docs/slideshow.md, Step 2) ───────────────────────
+
+// One slideshow of an album as GET /api/albums/{id}/slideshows lists it.
+export interface SlideshowSummary {
+  id: string;
+  album_id: string;
+  name: string;
+  owner_id: string; // its author
+  owner_name: string | null; // the author's display name, else email
+  is_author: boolean; // the caller made it: only they edit it
+  can_delete: boolean; // the author, or the album's owner
+  entry_count: number;
+  // The photos' times and the clips whose length is known, added up, in seconds.
+  length_s: number;
+  created_at: string;
+  updated_at: string;
+}
+
+// An entry's item as GET /api/slideshows/{id} gives it: what the player and the editor need, and
+// never a presigned URL (a show can outlast one; each entry's URL is asked for as it is needed).
+export interface SlideshowItemDetails extends SlideshowItem {
+  gps_confidence: number | null;
+  initial_yaw: number | null;
+  initial_pitch: number | null;
+  initial_fov: number | null;
+  duration_sec: number | null; // a video's length once the server measured it
+  width_px: number | null;
+  height_px: number | null;
+  // Only with ?include=tile: the item's tile (#98), null until the server made it.
+  tile?: MediaTile | null;
+}
+
+// A stored entry: the item and the entry's own settings, in show order.
+export interface SavedSlideshowEntry {
+  media_id: string;
+  duration_s: number | null;
+  clip_start_s: number | null;
+  clip_end_s: number | null;
+  sound: boolean | null;
+  motion: CameraPath | null;
+  item: SlideshowItemDetails;
+}
+
+// GET /api/slideshows/{id}, and PUT's answer (with dropped).
+export interface SavedSlideshow extends SlideshowSummary, SlideshowSettings {
+  album_name: string;
+  version: number;
+  entries: SavedSlideshowEntry[];
+}
+
+// One entry of a PUT /api/slideshows/{id} body, in show order.
+export interface SlideshowEntryInput {
+  media_id: string;
+  duration_s?: number | null;
+  clip_start_s?: number | null;
+  clip_end_s?: number | null;
+  sound?: boolean | null;
+  motion?: CameraPath | null;
+}
+
+// The whole slideshow, as PUT /api/slideshows/{id} replaces it. version: the one the editor
+// started from (or its last save's); another one is a 409.
+export interface SlideshowSaveInput extends SlideshowSettings {
+  version: number;
+  name: string;
+  entries: SlideshowEntryInput[];
+}
+
+export interface SlideshowSaveResult extends SavedSlideshow {
+  // Entries whose item had left the album, left out of what was stored.
+  dropped: number;
+}
+
+// Which of the album's items a new slideshow starts with (POST /api/albums/{id}/slideshows): the
+// filters go in the query string as the Map's do (dates, media types, owner), and a trip of the
+// caller's in the body.
+export interface NewSlideshowInput {
+  name: string;
+  trip_id?: string;
+  from_date?: string; // YYYY-MM-DD
+  to_date?: string;
+  media_types?: MediaItem["media_type"][];
+  owner?: "mine" | "shared";
 }

@@ -1,6 +1,6 @@
 # Slideshows — design
 
-Status: designed on 2026-11-22; its questions were settled on 2026-11-30. Step 1 (#102) is built, and "Implementation notes" at the end lists where its code differs from this plan. Steps 2 to 4 are designed and not built. It designs #55 ("Trip video"), whose issue asks what that should be: an automatic slideshow of a trip, an exported MP4, or something to edit and share. The answer here is a slideshow that plays in the browser, is kept in an album, is edited by one member and is watched by every member. An exported video file is left for later ("Later"). "Decisions" holds what was decided, and no question is left open.
+Status: designed on 2026-11-22; its questions were settled on 2026-11-30. Steps 1 (#102) and 2 (#103) are built, and "Implementation notes" at the end lists where their code differs from this plan. Steps 3 and 4 are designed and not built. It designs #55 ("Trip video"), whose issue asks what that should be: an automatic slideshow of a trip, an exported MP4, or something to edit and share. The answer here is a slideshow that plays in the browser, is kept in an album, is edited by one member and is watched by every member. An exported video file is left for later ("Later"). "Decisions" holds what was decided, and no question is left open.
 
 ## Goal and terms
 
@@ -120,7 +120,7 @@ The interpolation moves into `src/lib/cameraPath.ts`, which is pure. The player,
 
 ## Step 2: Saved slideshows
 
-### Schema — `000018_slideshows.up.sql`
+### Schema — `000019_slideshows.up.sql`
 
 ```sql
 -- Slideshows (#55): an album member arranges album items to play one after another. Every member
@@ -191,8 +191,8 @@ CREATE INDEX slideshow_entries_media_idx ON slideshow_entries (album_id, media_i
 - **The PUT transaction.**
   - The PUT locks the slideshow row (`FOR UPDATE`) and compares `version`. A different version is 409 and writes nothing.
   - It reads the media types of the listed items that are still in the album, checks the entries against them, deletes the old entries and inserts the new ones in one `INSERT … SELECT` joined to `album_media`.
-  - An entry whose item has left the album is dropped and counted in `dropped`. An item that leaves during the save (a foreign key violation) is 409 too, and the editor saves again.
-  - Removing an item from the album cascades into the entries while the PUT replaces them, so the two can deadlock. The PUT runs again on a deadlock (`retryOnDeadlock`, 3 attempts), as the capture time routes do.
+  - An entry whose item has left the album is dropped and counted in `dropped`. An item that leaves during the save (a foreign key violation) runs the save again, and after the third attempt it is 409 and the editor saves again.
+  - Removing an item from the album cascades into the entries while the PUT replaces them, so the two can deadlock. Whichever side Postgres aborts runs again, 3 attempts in all: the PUT on a deadlock or a foreign key violation (`retrySlideshowTx`), the removal on a deadlock (`retryOnDeadlock`, as the capture time routes do).
 
 ### Albums and Trips pages
 
@@ -299,7 +299,7 @@ The PUT of Step 2 gains `"tracks": [audio_id, …]`. A file that is not the auth
 Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mocks.
 
 **Backend integration**
-- The schema: an entry of an item that is not in its album is refused, and so is an entry whose album is not its slideshow's. Each cascade: an item removed from the album, the media deleted, a member leaving (their slideshows go, and their items leave other members' slideshows), the album deleted. Migration 18 up, down and up again.
+- The schema: an entry of an item that is not in its album is refused, and so is an entry whose album is not its slideshow's. Each cascade: an item removed from the album, the media deleted, a member leaving (their slideshows go, and their items leave other members' slideshows), the album deleted. Migration 19 up, down and up again.
 - The routes:
   - Someone who is not a member gets 404 on every route; a member gets 403 on PUT and DELETE; the album owner deletes another member's slideshow.
   - Create with filters and with `trip_id` (a foreign trip is 404); 1,000 entries are accepted, and more, or none, is 409.
@@ -326,7 +326,7 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
 ## Phases (one PR each)
 
 1. **Step 1, gallery play and the player** (#102, M). No backend change. Built.
-2. **Step 2, saved slideshows** (#103, L): the migration, the routes, the Albums and Trips pages, and the editor without camera paths. It needs #98's tiles for the strip and the item picker: without them, the strip would load originals.
+2. **Step 2, saved slideshows** (#103, L): the migration, the routes, the Albums and Trips pages, and the editor without camera paths. It needs #98's tiles for the strip and the item picker: without them, the strip would load originals. Built.
 3. **Step 3, camera paths in the editor** (#104, M).
 4. **Step 4, music** (#105, M).
 
@@ -344,13 +344,15 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
 #55 ("Trip video") is the parent, and the four steps are its sub-issues:
 
 - #102: Step 1, play a trip or album gallery as a slideshow. Built.
-- #103: Step 2, saved slideshows in albums, with an editor. It needs #98's tiles.
+- #103: Step 2, saved slideshows in albums, with an editor. Built.
 - #104: Step 3, pan and zoom keyframes in the editor.
 - #105: Step 4, background music.
 
 ## Implementation notes
 
-Where the code of Step 1 differs from or adds to the plan above. `CLAUDE.md` documents the current behaviour.
+Where the code of Steps 1 and 2 differs from or adds to the plan above. `CLAUDE.md` documents the current behaviour.
+
+### Step 1 (#102)
 
 **Preloading**
 - Only the next entry is prepared in full. The one after it is warmed: its URL and a 360° video's keyframes are fetched and a photo's bytes download, but nothing is decoded and no video element is made. Two entries in full would mean three video decoders and four decoded photos at a crossfade; a 72-megapixel photo is about 290 MB decoded.
@@ -390,6 +392,21 @@ Where the code of Step 1 differs from or adds to the plan above. `CLAUDE.md` doc
 - The entries' dots are circles on one canvas, in the gallery's colours, and only the current entry is the gallery's green marker. A fly then moves one canvas instead of one element per item. The dots take no click and no focus.
 - Leaflet's own keyboard handling is off on this map and the map is no stop for Tab, so the arrow keys step the show after a click on the map.
 
+**A moving photo**
+
+This part was changed during Step 2's testing; it is the player's, so it is noted here.
+- A flat photo never gets `will-change: transform` now, however it moves (`flatSlide` in `slides.ts`). Before, every flat slide that moved along a path got it, the automatic zoom's photos among them. A flat video that moves along a path keeps it: a video is drawn as one picture, with no tiles. `slides.test.ts` checks that no photo gets it, moving or still, and that one left on its `<img>` is dropped.
+- **The lines.** In a Chromium-based browser on Linux with an integrated Intel GPU, GPU rasterization and a fractional display scale, thin dark lines crossed every photo while the automatic zoom moved it: two vertical ones at about a quarter and three quarters of its width, sometimes a horizontal one. They were gone in full screen, never showed in Firefox, and could not be brought about in headless Chromium.
+- **Five variants** were tried in the real player on that device. The `<img>` with `will-change` as it was, the same with the corner map and the bar hidden, and the same without the slide layer's inline opacity all showed the lines. The `<img>` without `will-change`, and the photo drawn once into a `<canvas>` that moved instead, did not. All five looked equally smooth. With `will-change`, Chromium rasters the photo in tiles at a scale it keeps for a while, and scales the tiles on the compositor as it moves; the lines were the joins between those tiles.
+- **Not the canvas.** A canvas version was built and measured, then dropped. In Chromium the first draw of a JPEG into a canvas decodes it again on the main thread, even after `img.decode()`, in the frame that makes the slide, which is the first frame of a crossfade. On an integrated Intel GPU that held up 1 to 3 frames for a 12-megapixel photo and 9 to 12 for a 48-megapixel one, while the outgoing photo stood still. The moving canvas was also 10 to 15 % softer in the part of the photo on screen; Firefox, which has no `imageSmoothingQuality`, drew it aliased; an animated PNG or WebP froze on its first frame; and a long zoom needed several canvases per photo.
+- **What it costs.** Measured headless, in Chromium 148 on an integrated Intel GPU and on its software rasteriser (SwiftShader) and in Firefox 150, with JPEGs of 12 and 48 megapixels, pixel ratios of 1, 1.5 and 3, and stages of 1600 × 900 and 390 × 844, the photo without `will-change` against with it:
+  - A steady 5 s zoom on the GPU dropped no frame in any of them. It took about 55 to 60 ms a second more of the GPU process's time, and about 11 ms a second of raster work.
+  - On SwiftShader with 8 cores it dropped no frame either, with the raster workers busy 0.8 to 1.5 cores at 1600 × 900 (about 0.15 at 390 × 844). Held to 2 cores with the main thread slowed 4×, it dropped one frame once, on the 48-megapixel photo.
+  - The frame that makes the slide cost the same as with `will-change`: on the GPU no frame dropped for 12 megapixels and 1 to 2 for 48. Software raster decodes a 48-megapixel photo at its first paint either way, which takes 5 to 15 frames.
+  - Every frame was as sharp as a still `<img>`. With `will-change`, Chromium's raster was erratic: from 0.62 to 1.76 times a still's mean squared gradient, as the raster scale jumped.
+  - Firefox behaved the same with and without `will-change`. Either way it stalls when a new photo first scales up, for about 100 ms at 12 megapixels and 300 ms at 48, as it did before.
+- Safari, Android phones, real displays and the final code on the device that showed the lines were not measured: every measurement above ran headless. WebKit paints on the CPU, so there a photo without `will-change` is most likely painted again on every frame of the zoom; that is an inference, not a measurement ("Not yet tried on real devices" below).
+
 **Outside the player**
 - `listenVideoKeys` also prevents the default of the Space keyup after a keydown it handled: Firefox clicks a focused button on that keyup, which would toggle twice. This reaches every full-size player.
 - `keepTabInside` leaves out controls inside a `[hidden]` box. The mini map keeps its corner buttons in one while it is hidden, and they were counted as the last control.
@@ -406,3 +423,75 @@ Vitest runs the show on stubbed media and the E2E spec in desktop Chromium. Thes
 - A video longer than 15 minutes, and a show paused for longer than that on a video.
 - The automatic zoom's look on a 72-megapixel photo, and how long black lasts before a 72-megapixel 360° photo.
 - A trip of 2,000 located items on the corner map.
+- A moving photo without `will-change`, as built, on the device that showed the lines ("A moving photo" above).
+- A moving photo in Safari on an iPhone and a Mac and in Chrome on Android: whether the zoom stays smooth, and how warm the device gets, since there the photo is most likely painted again on every frame.
+
+### Step 2 (#103)
+
+**Schema and routes**
+- The migration is `000019_slideshows`, not 18: #98's derivatives took 18. Its tables, checks, keys and indexes are the ones above.
+- A slideshow's summary (the list's rows) is `{id, album_id, name, owner_id, owner_name, is_author, can_delete, entry_count, length_s, created_at, updated_at}`: `entry_count` instead of `entries`, which names the entries themselves in `GET /api/slideshows/{id}`. `length_s` is rounded to the millisecond in SQL, and a clip is cut to the video's `duration_sec` where that is known. `photo_s` and an entry's `duration_s`, stored as `REAL`, are read as float32, so 2.3 goes out as 2.3 and not as 2.299999952.
+- `GET /api/slideshows/{id}` adds `album_name`, and each entry carries its item as a nested `item` object rather than as fields beside its own, with `id` and `gps_confidence` too (the corner map colours a dot by it). It reads the summary and the entries in one `REPEATABLE READ`, read-only transaction, so they agree.
+- `GET /api/slideshows/{id}?include=tile` adds each item's #98 tile (`PresignGetTile`, the URL a grid gets; `null` until made, and when the signature fails, which is logged). The editor asks for it, for the strip; the player does not. Any other `include` is 400. There are still no URLs of originals or previews: the player asks for each entry's as it needs it.
+- `GET /api/albums` gives each album's `slideshow_count`, for the card's "Slideshows (N)".
+- **Making one.** The query takes the Map's filters through `validateMediaFilters` (dates, media types, `owner`, `has_location`); `trip_id` or `album_id` in the query is 400, since the album is the path's and a trip goes in the body. The body is strict JSON of at most 16 KiB. The selection is counted twice: once without locks, so an album of 50,000 items is refused before anything is locked, then again in the statement that stores the entries (`slideshowSelectionInsertSQL`), which locks the album's rows (`FOR KEY SHARE`, in `media_id` order) and stores nothing past 1,000, so the refusal can come from either count with the same reason. Making one runs again on a deadlock or a foreign key violation, as a save does; after the third attempt, whichever of the two it failed on, it is 409 "The album's items changed while the slideshow was made. Try again." The answer is 201 with the slideshow as `GET` returns it, without tiles.
+- **A save.** Every top-level key is required and none may be null. A save may leave no entries: the list then says "No entries", and the view offers the author Edit. The bounds the plan left open: a clip's start 0 to 86,400 s and its end above 0 and at most 86,400 s, and at least 0.5 s after the start, or after 0 without one, since the player and `length_s` start such a clip at 0 ("entry 3: a clip must end at least 0.5 seconds after it starts"; the table's check passes an end alone, so only the server holds it); keyframes `x` and `y` 0–1, `zoom` 1–16, `yaw` within ±4π, `pitch` within ±π/2, `fov` 30–110, `t` 0–86,400 and strictly ascending, and on a photo at most 1 (a fraction of its slide). A refusal names the entry, counted from 1 ("entry 3: duration_s must be 0.5 to 600 seconds"); too many entries reads "a slideshow holds at most 1,000 entries". A camera path is stored as marshalled again from the checked keyframes, never as the bytes sent.
+- After the slideshow's row, a save locks the listed items' `album_media` rows (`FOR KEY SHARE`, in a fixed order) before it checks and replaces the entries, so none of them can leave during the save, and a removal that starts later waits for the commit. A removal already under way can still deadlock with a save or a create: removing items deletes `album_media` rows in the order its scan meets them, and removing a member or the album deletes their `album_media` rows before the slideshows its cascade from `album_members` reaches next, while a save goes from its slideshow to `album_media`. A slideshow's delete can deadlock with a removal of items or of a member, because its cascade takes the entries by position and theirs item by item. Whichever side Postgres aborts runs again: a save or a create through `retrySlideshowTx`, a delete through `retryOnDeadlock` (`SlideshowHandler.Delete`), and the removals through `AlbumHandler.execRemoval`, which wraps their one statement in `retryOnDeadlock`. The delete and the removals are one statement each, so an aborted run changed nothing, and a retry deletes once and answers with the right count or status. Each deadlock costs about a second, Postgres's `deadlock_timeout`.
+- Both 409s of a save are JSON: `{"error":"stale_version","version":N}` (the stored version) and `{"error":"items_changed"}`, which comes only after 3 attempts that each failed on a deadlock or a foreign key violation, in any mix. Other refusals stay plain text.
+- A save and a create retry through `retrySlideshowTx` (a deadlock or a foreign key violation, 3 attempts in all). `retryOnDeadlock`, which takes a deadlock alone, now serves more than the capture time routes: the album routes' removals and a slideshow's delete use it too. Its constant is now `deadlockAttempts` (still 3), and each caller names its area in the log ("media: set taken_at", "albums: remove media", "slideshows: delete"); nothing changed for the capture time routes.
+- Making, saving without some entries and deleting a slideshow are logged at Info.
+
+**The pages**
+- `SlideshowView` hosts a saved slideshow on the Albums page and from a link. It mounts the player or the editor only once `GET /api/slideshows/{id}` has answered. Until then a shell ("Loading slideshow…", Close) holds the view's history entry, its keys and the focus, and the player or the editor takes the entry over in the commit that closes the shell. The shell takes the focus in a passive effect, not a layout effect: opened from a dialog that closes in the same commit, the dialog's focus trap still takes the focus back during the layout phase. A 404, or a slideshow of another album than the URL names, closes the view with the reason above the albums.
+- The view's URL is the mode it was opened in. The author of an empty slideshow gets Edit, which turns the view into the editor and its URL into the edit URL, through the loading shell, so the editor mounts once, on the slideshow fetched again with its tiles; someone else opening an edit link gets the player on the play URL.
+- "New slideshow…" opens its dialog over the list rather than in place of it. The list's dialog gives the focus back to the card's "Slideshows (N)" when it closes (Radix has no trigger to return it to), and so does the view.
+- A slideshow made from the list opens only while the list is still open on its album. One the new slideshow's dialog hands over after the list closed opens nothing over what the user went on to (the album's grid, another dialog): the albums are reloaded for the count, and the Albums page says where it is in a status line, until a list of slideshows is opened again.
+- The Albums page reloads its albums when a slideshow view closes, not after each autosave.
+- The Trips page's "Make a slideshow…" opens the editor without a URL: the slideshow is in an album, and the Trips page has no URL for it. A slideshow finished while something else is open over the list (a trip's grid, the Checks view, a dialog, another slideshow) is only announced, since an editor opened under a dialog or over another view would fight it for the keys and the focus. The notice says where to find the slideshow again. A refusal after the trip was added says that its items are in the album now, with the server's reason; the picker's description names the trip.
+- Before the album picker opens, "Make a slideshow…" checks the card's own count: a trip without items, or with more than 1,000, is refused at once in a notice that names the trip (the latter ending in the server's "A slideshow holds at most 1,000."), so no album is made and nothing is added; a count gone stale since the list loaded still gets the server's 409. The slideshow is named after the trip, trimmed and cut to 200 code points, else after the album, settled before any request: a trip's name has no length limit and may be spaces only, and the server would refuse such a name only after the add.
+- The leave and remove confirmations group their counts ("Your 1,000 items"), and say "items" or "slideshows" without a number when that count failed. Counting a removed member's items lists the whole album (`listMedia` with `album_id`), so on a large album the confirmation comes after a few requests, the button busy meanwhile.
+
+**The editor's model and saving**
+- The model (`src/lib/slideshowEdit.ts`) is a reducer outside React. An action that changes nothing returns the same state, so it makes no render and no undo step. `setDuration`, `setClip`, `setSettings` and `rename` take a `coalesce` key, so typing a name or dragging a clip handle is one undo step. Each drag of a clip handle gets a key of its own from a counter outside the component, so two drags are two undo steps even when the clip editor was mounted again between them (the player opening over the editor unmounts the stage). `setTiles` puts new tile URLs into the doc and its history without an undo step or a save.
+- Undo and redo keep the selected entries that still exist. When the active entry is gone, the first selected entry still there becomes active, else the entry now at its old position, so undoing an add keeps the author's place in the strip.
+- Moving a selection with gaps closes it up, as a file manager does: for A B C D E with B and D selected, earlier gives B D A C E and later gives A C E B D. A drag leaves the dragged entries selected, and Sort by time keeps the selection, in the new strip order. Added entries are selected and the first of them in strip order is active; by time, an undated entry already in the show counts as later than any time, and times compare to the microsecond, as the server sorts them. A removal makes the entry after it active.
+- `toSaveInput` trims the name, sends explicit nulls, and nulls a field the item's kind does not take (a duration on a video, a clip or sound on a photo), so no state of the editor makes a body the server refuses for that.
+- `earliestClipEnd` and `latestClipStart` give a clip gap the server accepts: in floating point 2.3 − 1.8 is 0.4999…, which it refuses. The clip editor clamps with them. `clipProblem`, like the server, measures an end without a start from 0, so an end alone is at least 0.5 s: `earliestClipEnd(0)` is that end, and an end below 0.5 s has no start that makes a clip.
+- `dropMedia` also removes undo and redo steps that no longer change anything once the items are gone, so an undo never does nothing visible. `reset` goes on with the counter of entry keys rather than starting it again, so nothing the screen keeps by key mixes a new entry up with an old one.
+- `useAutosave` decides whether there is something to save by content (`sameContent`: the trimmed name, the settings, each entry's stored fields), not by object identity: an undo back to what is stored, or a name that differs only in surrounding spaces, sends nothing.
+- It refuses an empty or over-long name itself, without a request; the next change saves as usual.
+- `reset` takes the slideshow loaded again, not only its version, so the hook knows exactly what is stored whatever order the reload's two calls run in.
+- An `items_changed` 409 is sent again after the usual second, twice in a row at most; the third is a failure. `flush` sends it again at once.
+- The hook reads its `version` only when it mounts and follows each save after that. Once it unmounts it sends nothing more and reports nothing; a save in flight is not aborted.
+
+**The editor's screen**
+- The editor's own pure parts are in `editor/clip.ts`, `editor/strip.ts` and `editor/editorText.ts`, beside the model rather than in it.
+- Back has already left the editor's history entry when its close runs, and the close may wait for a save or ask. So the editor uses `useCloseOnBack(closeOnBack, !entryTaken, url)`, and when the author stays it takes a new entry, so back closes it later.
+- Close, Escape and back wait for anything not stored, not only a change waiting or in flight: `flush` tries a failed save once more, and `confirm` asks only when the changes still cannot be stored. A close still waiting when the editor goes (its host closed it meanwhile) neither asks nor calls `onClose`.
+- Space goes to the stage's video except in the strip, where it ticks an entry, and on a button, link, option or slider, which it works; M goes to the video everywhere but in a text field. The player takes Space even on its own buttons; an editor has too many buttons for that. `listenVideoKeys` does not pass the key to its callbacks, so a capture listener added just before it notes which key it was.
+- The stage's URL cache (by media ID, 10 minutes) decides only whether the server is asked as an entry is shown. An entry shown from the cache keeps those URLs while it stays on the stage, as a fetched entry does, so the cache running out never reloads the entry on screen.
+- A key in the strip, or a drop, moves the focus to the active tile only when its action changes the editor's state (`dispatchWithFocus` asks the reducer first, and the wish lasts one commit). After an arrow at an end, or Delete with nothing selected, the focus stays where the author takes it next, and no later render pulls it into the strip, where a Backspace meant for the name would remove an entry.
+- A press the strip never heard released is dropped, and a drag it began ends where it began: on a release off the strip (only a drag captures the pointer), on the mouse pressing again off the strip (a release outside the browser's window), on the window losing the focus, and on a mouse moving over the strip with no button held; the mouse's next press on the strip is taken as a new one. So a press that starts off the strip and is dragged over it never moves an entry pressed before.
+- The panel's duration field is for the photos selected when it was typed in. A selection that takes in another photo starts it afresh (`CommitField`'s `resetKey`, a round raised only then), so a time is never stored for a photo it was not typed for. One that only loses photos, unselected or dropped by a save, keeps the text, which is still for the photos left. The field is never mounted again, so it keeps the focus, and an Escape there stays the field's. For photos of different times ("Mixed") an empty field puts them all on the slideshow's default once the author typed in it, or on Enter; tabbing through changes nothing.
+- The header's button is "Play slideshow", not "Play", beside the clip editor's "Play video" and "Play clip". Its label shows from `sm` up and is for screen readers only below.
+- The save status reads "Saving…" both while a change waits for its second and while it is sent, and "Not saved" during a conflict, beside the banner.
+- Set start (I) at or past the clip's end lets the end go, so the clip runs to the end of the video; Set end (O) at or before the start lets the start go. A clip dragged or typed out to the whole video is stored as no clip: a start of 0 becomes null, and so does an end within a twentieth of a second (half a tenth) of the video's length, or past it. A handle lands on a tenth, so on a video of 12.345 s dragging to the far right, nudging to the last tenth, End and typing the End field's placeholder ("12.3") all store no end.
+- The Add items dialog places items where their capture time fits by default when the show is in time order, else after the selection; the first choice reads "At the end" when nothing is selected. It also has Pick all and Clear picks, keeps picks a filter hides, shows 200 tiles at a time with Show more, and adds the picked items in capture order.
+- The Settings section repeats the Name field of the header; both rename with the same undo step. The sound choice reads "The slideshow's default (with sound)" or "(muted)".
+- Layout: on a phone held upright one scrolling column, the stage at 38vh (at least 192 px) with the clip editor under it, then the panel; held sideways (`short:`) the same, with the stage at 70vh; from `sm` the stage beside a 320 px panel. The toolbar and the strip stay at the bottom, and on a phone the save status has a row of its own under the header.
+- The stage shows a 360° entry as the player does, through the same slide code (`useSphereSlide` on `createSlide`): a sphere at the item's default view or at the start of the entry's own path, without the automatic turn (the slide is made as for reduced motion). A 360° photo's texture is its 2048 px preview, else the original. A 360° video's element is the stage's own, kept out of the document like the player's, and is the sphere's texture; its view follows the entry's path, else the item's keyframes, at its `currentTime`. The author can drag to look around; nothing of it is stored (editing keyframes is Step 3, #104).
+- A dragged view holds while the video is paused, until it plays or is sought. A seek while paused puts the view on the path at the new time at once, so the paused stage shows what the show plays there. That holds after a tap paused the video too: the sphere counts every press as a look, and no look time passes while paused, so the hold a tap started would otherwise never run out. While the video plays, a seek leaves a hold to run out, as in the show.
+- The sphere is kept while what it reads (the item's id, type and default view, the entry's path) stays the same, compared by value. A renewed tile copies the item in the doc and its undo steps, and making the sphere again there would make a new WebGL context and lose the view the author dragged to.
+- Without WebGL, or once the context is lost, the stage shows `WebGLNotice`; a 360° video's clip editor still works then. Only one context exists, and it is given up while the player is open over the editor.
+- In a phone's scrolling column, held either way, a vertical swipe on the sphere scrolls the column, and a drag that starts sideways turns the view. OrbitControls puts `touch-action: none` on its canvas inline, and held sideways the 70vh stage is taller than what the column shows, so nothing under it could be reached by touch; `SPHERE_STAGE` sets `pan-y !important` on the canvas instead. From `sm` on the canvas keeps every touch.
+- A tile's length never breaks over two lines ("19.7 s"): the marks beside it (360°, a clip, an own path) move up a row on a narrow tile.
+- With 1,000 entries: the strip's tiles are memoised and only those near the viewport render; the "In show" counts are worked out only while the Add items dialog is open; the time order and the count are memoised on the entries, so typing the name does not count them again.
+
+**Not yet tried on real devices**
+
+Vitest runs the editor in jsdom, and the E2E spec makes, reorders and plays a slideshow in desktop Chromium. These were not tried:
+- The strip's long-press drag, its auto-scroll and its handling of `touchmove` in Safari on an iPhone and in Chrome on Android.
+- The editor's layout on a 360 px phone.
+- A slideshow opened from a link or the list whose first entry is a video with sound, in Safari: the player mounts after `GET /api/slideshows/{id}` answers, not inside the click, so the video elements are not `load()`-ed in a gesture and the show may start paused on its Play button. Later clicks bless them.
+- The editor's 360° stage in Safari and Firefox: the first frame of a 360° video kept out of the document with `preload` auto, and the frames shown while a paused 360° video is scrubbed.
+- On a phone, `touch-action: pan-y` on the sphere: a vertical swipe scrolls the column, a drag that starts sideways turns the view and can then tilt it, and a two-finger pinch still zooms the sphere.

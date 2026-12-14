@@ -4,14 +4,17 @@ import { api } from "@/api/client";
 import { describeError } from "@/lib/errors";
 import { useHistoryChange } from "@/lib/history";
 import { LAST_VIEWED_CLASS, useLastViewed, useRevealLastViewed } from "@/lib/lastViewed";
-import { currentRoute } from "@/lib/routes";
+import { currentRoute, routeUrl, slideshowRoute, type SlideshowRoute } from "@/lib/routes";
 import { matchesSearch, SEARCH_MIN_ITEMS } from "@/lib/search";
+import { leaveConfirmMessage, madeSlideshowMessage, removeMemberConfirmMessage, slideshowsButtonLabel } from "@/lib/slideshows";
 import type { Album, AlbumMember, DirectoryUser, MediaItem } from "@/types";
 import { useCurrentUser } from "@/components/auth/AuthContext";
 import { CollectionGridView } from "@/components/grid/CollectionGridView";
 import type { MediaGridHandle } from "@/components/grid/MediaGrid";
 import { MediaGalleryOverlay } from "@/components/MediaGalleryOverlay";
 import { SearchInput } from "@/components/SearchInput";
+import { SlideshowsDialog } from "@/components/slideshow/SlideshowsDialog";
+import { SlideshowView } from "@/components/slideshow/SlideshowView";
 import {
   Dialog,
   DialogContent,
@@ -50,15 +53,34 @@ function userLabel(u: { display_name: string | null; email: string | null }, fal
   return u.display_name ?? u.email ?? fallback;
 }
 
-// The caller's own items in the album: exactly what leaving removes.
-async function countOwnItems(albumId: string): Promise<number> {
-  return (await api.listMedia({ album_id: albumId, owner: "mine" })).length;
+// A member's items and slideshows in the album: exactly what leaving, or being removed, takes out
+// of it. The counts only make the confirmation precise, so a count that fails is null (logged) and
+// the confirmation names the things without a number.
+function countOrNull(count: Promise<number>): Promise<number | null> {
+  return count.catch((e) => {
+    console.error(e);
+    return null;
+  });
 }
 
-function leaveMessage(name: string, ownItems: number | null): string {
-  if (ownItems === 0) return `Leave "${name}"? You will lose access to its items.`;
-  const items = ownItems === null ? "Your items" : `Your ${plural(ownItems, "item")}`;
-  return `Leave "${name}"? ${items} will be removed from the album, and you will lose access to it.`;
+async function countSlideshowsBy(albumId: string, userId: string): Promise<number> {
+  return (await api.listSlideshows(albumId)).filter((s) => s.owner_id === userId).length;
+}
+
+// The caller's own: the media list filters them on the server.
+function countOwn(albumId: string, meId: string): Promise<[number | null, number | null]> {
+  return Promise.all([
+    countOrNull(api.listMedia({ album_id: albumId, owner: "mine" }).then((items) => items.length)),
+    countOrNull(countSlideshowsBy(albumId, meId)),
+  ]);
+}
+
+// Another member's: the album's whole list, counted by owner.
+function countMember(albumId: string, userId: string): Promise<[number | null, number | null]> {
+  return Promise.all([
+    countOrNull(api.listMedia({ album_id: albumId }).then((items) => items.filter((m) => m.owner_id === userId).length)),
+    countOrNull(countSlideshowsBy(albumId, userId)),
+  ]);
 }
 
 function NewAlbumDialog({
@@ -216,10 +238,15 @@ function MembersPanel({
 
   const removeMember = async (m: AlbumMember) => {
     const name = userLabel(m, "this member");
-    if (!confirm(`Remove ${name} from "${album.name}"? Their items will be removed from the album, and they will lose access to it.`))
-      return;
     setBusy(true);
     setError(null);
+    const [items, slideshows] = await countMember(album.id, m.user_id);
+    // Counting a large album takes a while; a dialog closed meanwhile must not ask.
+    if (!mounted.current) return;
+    if (!confirm(removeMemberConfirmMessage(name, album.name, items, slideshows))) {
+      setBusy(false);
+      return;
+    }
     try {
       await api.removeAlbumMember(album.id, m.user_id);
       await loadMembers();
@@ -235,14 +262,11 @@ function MembersPanel({
   const leave = async () => {
     setBusy(true);
     setError(null);
-    // The count only makes the confirm precise; leaving works without it.
-    const ownItems = await countOwnItems(album.id).catch((e) => {
-      console.error(e);
-      return null;
-    });
+    // The counts only make the confirm precise; leaving works without them.
+    const [ownItems, ownSlideshows] = await countOwn(album.id, me.id);
     // Counting a large album takes a while; a dialog closed meanwhile must not ask.
     if (!mounted.current) return;
-    if (!confirm(leaveMessage(album.name, ownItems))) {
+    if (!confirm(leaveConfirmMessage(album.name, ownItems, ownSlideshows))) {
       setBusy(false);
       return;
     }
@@ -378,15 +402,39 @@ function galleryFromUrl(): Gallery | null {
   return route.tab === "albums" && route.collectionId !== null && route.itemId !== null ? { itemId: route.itemId } : null;
 }
 
+// A saved slideshow open over the page (#103): from the URL, or from the album's list, whose card's
+// Slideshows button gets the focus back when it closes (fromCard).
+interface Slideshow extends SlideshowRoute {
+  fromCard: boolean;
+}
+
+function slideshowFromUrl(): Slideshow | null {
+  const route = currentRoute();
+  return route.tab === "albums" && route.slideshow ? { ...route.slideshow, fromCard: false } : null;
+}
+
 export function AlbumsPage() {
   const me = useCurrentUser();
   const [albums, setAlbums] = useState<Album[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Where a slideshow made after its list was closed is, since nothing opens it (SlideshowsDialog):
+  // said until a list of slideshows is opened again.
+  const [notice, setNotice] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   // Ids, not Album objects, so the grid, the gallery and the dialog follow refreshed counts and names.
   const [grid, setGrid] = useState<Grid | null>(gridFromUrl);
   const [gallery, setGallery] = useState<Gallery | null>(galleryFromUrl);
   const [membersId, setMembersId] = useState<string | null>(null);
+  // The album whose slideshows are listed (the card's Slideshows dialog), and the slideshow open.
+  const [slideshowsId, setSlideshowsId] = useState<string | null>(null);
+  const [slideshow, setSlideshow] = useState<Slideshow | null>(slideshowFromUrl);
+  // Each card's Slideshows button, by album, for the focus to come back to.
+  const slideshowButtons = useRef(new Map<string, HTMLButtonElement>());
+  // The album whose button gets the focus once the slideshow view has gone, or the list closed.
+  const [refocus, setRefocus] = useState<string | null>(null);
+  // The album whose list was opened last: the list's dialog has closed by the time Radix asks
+  // where the focus goes.
+  const lastListed = useRef<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [lastViewed, rememberViewed] = useLastViewed(me.id, "albums");
@@ -397,6 +445,8 @@ export function AlbumsPage() {
   gridRef.current = grid;
   const galleryRef = useRef(gallery);
   galleryRef.current = gallery;
+  const slideshowRef = useRef(slideshow);
+  slideshowRef.current = slideshow;
   const gridHandle = useRef<MediaGridHandle>(null);
 
   const load = useCallback(() => {
@@ -414,6 +464,7 @@ export function AlbumsPage() {
   const gridAlbum = albums?.find((a) => a.id === grid?.id) ?? null;
   const subtitle = !gridAlbum || gridAlbum.is_owner ? undefined : `by ${gridAlbum.owner_name ?? "another user"}`;
   const membersAlbum = albums?.find((a) => a.id === membersId) ?? null;
+  const slideshowsAlbum = albums?.find((a) => a.id === slideshowsId) ?? null;
 
   // The album left the list: deleted, or the caller is no longer a member. That is also how a grid
   // from the URL learns that its album was never readable. The gallery over it goes too.
@@ -430,7 +481,14 @@ export function AlbumsPage() {
   // renders them, and the effect above says why.
   useHistoryChange(() => {
     const route = currentRoute();
-    if (route.tab !== "albums" || route.collectionId === null) return;
+    if (route.tab !== "albums") return;
+    // A slideshow's entry (forward after back): it opens again, unless one is open already.
+    const show = route.slideshow;
+    if (show) {
+      if (slideshowRef.current === null) setSlideshow((open) => open ?? { ...show, fromCard: false });
+      return;
+    }
+    if (route.collectionId === null) return;
     const { collectionId, itemId } = route;
     if (gridRef.current === null) setGrid((open) => open ?? { id: collectionId });
     if (itemId !== null && galleryRef.current === null) setGallery((open) => open ?? { itemId });
@@ -450,6 +508,28 @@ export function AlbumsPage() {
     setGallery(null);
     if (lastItemId !== null) gridHandle.current?.focusItem(lastItemId);
   };
+
+  // Play, Edit or a slideshow just made, from the album's list: the list closes as the view opens.
+  const openSlideshow = (albumId: string, slideshowId: string, edit: boolean) => {
+    setSlideshowsId(null);
+    setSlideshow({ albumId, slideshowId, edit, fromCard: true });
+  };
+
+  // Its card's counts may have changed (a slideshow made from the list), and the focus goes back to
+  // the button that listed it.
+  const closeSlideshow = () => {
+    const open = slideshowRef.current;
+    setSlideshow(null);
+    if (open?.fromCard) setRefocus(open.albumId);
+    load();
+  };
+
+  // After the view has gone, so nothing in it takes the focus back.
+  useEffect(() => {
+    if (refocus === null) return;
+    slideshowButtons.current.get(refocus)?.focus();
+    setRefocus(null);
+  }, [refocus]);
 
   const startRename = (album: Album) => {
     setRenaming(album.id);
@@ -511,6 +591,11 @@ export function AlbumsPage() {
         </button>
       </div>
       {error && <p className="mb-2 text-sm text-red-500">{error}</p>}
+      {notice && (
+        <p role="status" className="mb-2 text-sm text-muted-foreground">
+          {notice}
+        </p>
+      )}
       {albums && albums.length === 0 && (
         <p className="text-muted-foreground">
           No albums yet. Create one to share media with other users, or ask someone to add you to theirs.
@@ -570,7 +655,23 @@ export function AlbumsPage() {
                     {album.name}
                   </button>
                 </h2>
-                <div className="ml-auto flex shrink-0 gap-2 touch:gap-0">
+                <div className="ml-auto flex shrink-0 flex-wrap justify-end gap-2 touch:gap-0">
+                  <button
+                    ref={(el) => {
+                      if (el) slideshowButtons.current.set(album.id, el);
+                      else slideshowButtons.current.delete(album.id);
+                    }}
+                    className={`text-muted-foreground hover:text-foreground ${TEXT_BUTTON_CLASS}`}
+                    aria-label={`${slideshowsButtonLabel(album.slideshow_count)} of ${album.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      lastListed.current = album.id;
+                      setNotice(null);
+                      setSlideshowsId(album.id);
+                    }}
+                  >
+                    {slideshowsButtonLabel(album.slideshow_count)}
+                  </button>
                   <button
                     className={`text-muted-foreground hover:text-foreground ${TEXT_BUTTON_CLASS}`}
                     aria-label={`Members of ${album.name}`}
@@ -645,6 +746,22 @@ export function AlbumsPage() {
         </DialogContent>
       </Dialog>
 
+      {/* Outside the cards: React events bubble out of the dialog's portal into its parent, and a
+          card click opens the album's grid. */}
+      <SlideshowsDialog
+        album={slideshowsAlbum}
+        onOpenChange={(open) => !open && setSlideshowsId(null)}
+        onOpen={(show, edit) => openSlideshow(show.album_id, show.id, edit)}
+        onChanged={load}
+        onCreatedAfterClose={(show) => setNotice(madeSlideshowMessage(show.name, show.album_name))}
+        // The dialog has no trigger of its own, so Radix would leave the focus on <body>: it goes
+        // back to the card's button, unless the dialog closed for a slideshow view, which has it.
+        onCloseAutoFocus={(e) => {
+          e.preventDefault();
+          if (slideshowRef.current === null) setRefocus(lastListed.current);
+        }}
+      />
+
       {/* Opened from the URL, the grid and the gallery are open before the list says what the
           album is. The grid, then the gallery over it: siblings in this order, so that a link to
           the gallery opens both and each takes its own history entry (history.ts restores them in
@@ -686,6 +803,24 @@ export function AlbumsPage() {
           onTimesChanged={() => {
             load();
             gridHandle.current?.reload();
+          }}
+        />
+      )}
+      {/* After the grid and the gallery: from a link it opens over the page alone, on the entry
+          startHistory made for it above the page's. Opened before the list is in, it says itself
+          when it cannot be opened. */}
+      {slideshow && (
+        <SlideshowView
+          key={`${slideshow.slideshowId}:${slideshow.edit}`}
+          albumId={slideshow.albumId}
+          slideshowId={slideshow.slideshowId}
+          edit={slideshow.edit}
+          url={routeUrl(slideshowRoute(slideshow.albumId, slideshow.slideshowId, slideshow.edit))}
+          currentUserId={me.id}
+          onClose={closeSlideshow}
+          onUnavailable={(message) => {
+            closeSlideshow();
+            setError(message);
           }}
         />
       )}

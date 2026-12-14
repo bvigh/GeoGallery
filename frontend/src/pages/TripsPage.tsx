@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ListChecks, X } from "lucide-react";
-import type { Album, MediaItem, ShiftTimesResult, Trip } from "../types";
+import type { Album, MediaItem, SavedSlideshow, ShiftTimesResult, Trip } from "../types";
 import { api, ApiError } from "../api/client";
 import { MediaGalleryOverlay, type TimesChangedHint } from "@/components/MediaGalleryOverlay";
 import { ShiftTimesDialog } from "@/components/ShiftTimesDialog";
@@ -9,9 +9,17 @@ import { useCurrentUser } from "@/components/auth/AuthContext";
 import { ChecksView } from "@/components/checks/ChecksView";
 import { CollectionGridView } from "@/components/grid/CollectionGridView";
 import type { MediaGridHandle } from "@/components/grid/MediaGrid";
+import { SlideshowView } from "@/components/slideshow/SlideshowView";
 import { useHistoryChange } from "@/lib/history";
 import { LAST_VIEWED_CLASS, useLastViewed, useRevealLastViewed } from "@/lib/lastViewed";
 import { currentRoute } from "@/lib/routes";
+import {
+  madeTripSlideshowMessage,
+  makingTripSlideshowMessage,
+  tripSlideshowError,
+  tripSlideshowName,
+  tripSlideshowRefusal,
+} from "@/lib/slideshows";
 import { shiftedMessage } from "@/lib/timeEdit";
 
 const byStartDateDesc = (a: Trip, b: Trip): number => {
@@ -21,7 +29,7 @@ const byStartDateDesc = (a: Trip, b: Trip): number => {
   return b.start_date.localeCompare(a.start_date);
 };
 
-// One per "Add to album…", so concurrent adds each report their own result.
+// One per "Add to album…" or "Make a slideshow…", so concurrent ones each report their own result.
 interface Notice {
   id: number;
   kind: "pending" | "success" | "error";
@@ -80,6 +88,13 @@ interface Gallery {
   itemId: string;
 }
 
+// A slideshow just made from a trip, open in the editor, and the trip whose button made it.
+interface OpenSlideshow {
+  albumId: string;
+  slideshowId: string;
+  tripId: string;
+}
+
 function gridFromUrl(): Grid | null {
   const route = currentRoute();
   return route.tab === "trips" && route.collectionId !== null ? { id: route.collectionId, trip: null } : null;
@@ -101,6 +116,12 @@ export function TripsPage() {
   const [editStartDate, setEditStartDate] = useState("");
   const [editEndDate, setEditEndDate] = useState("");
   const [pickerTrip, setPickerTrip] = useState<Trip | null>(null);
+  // The trip whose "Make a slideshow…" picker is open, and the slideshow it made, in the editor.
+  const [slideshowTrip, setSlideshowTrip] = useState<Trip | null>(null);
+  const [slideshow, setSlideshow] = useState<OpenSlideshow | null>(null);
+  // Each card's "Make a slideshow…" button, by trip, for the focus to come back to from the editor.
+  const slideshowButtons = useRef(new Map<string, HTMLButtonElement>());
+  const [refocus, setRefocus] = useState<string | null>(null);
   const [shiftTrip, setShiftTrip] = useState<Trip | null>(null);
   const [shiftLoad, setShiftLoad] = useState<ShiftLoad | null>(null);
   // Mounted only once asked for: the checks take seconds on the server, so no visit runs them.
@@ -117,6 +138,17 @@ export function TripsPage() {
   const galleryRef = useRef(gallery);
   galleryRef.current = gallery;
   const gridHandle = useRef<MediaGridHandle>(null);
+  // Whether anything is open over the list as last rendered. A slideshow made while the user went on
+  // to something else (a trip's grid, the checks, another dialog) is only announced: an editor
+  // opened under a dialog, or over another view, would fight it for the keys and the focus.
+  const coveredRef = useRef(false);
+  coveredRef.current =
+    grid !== null ||
+    checksOpen ||
+    slideshow !== null ||
+    pickerTrip !== null ||
+    slideshowTrip !== null ||
+    shiftTrip !== null;
   // The grid's trip as the list has it now (its name and count follow a reload).
   const gridTrip = grid ? (trips.find((t) => t.id === grid.id) ?? grid.trip) : null;
 
@@ -227,6 +259,48 @@ export function TripsPage() {
       settle("error", addErrorMessage(trip, album, e));
     }
   };
+
+  // The trip goes into the album first: a slideshow is made of an album's items, which every member
+  // can watch, and a trip is personal. Then the editor opens on it, with no URL of its own: one that
+  // named the Albums tab would switch tabs under it on back and forward. Its name is settled before
+  // any request, so the server never refuses it after the trip was added.
+  const makeTripSlideshow = async (trip: Trip, album: Album) => {
+    const name = tripSlideshowName(trip.name, album.name);
+    const id = notify("pending", makingTripSlideshowMessage(trip.name, album.name));
+    const settle = (kind: Notice["kind"], text: string) =>
+      setNotices((prev) => prev.map((n) => (n.id === id ? { ...n, kind, text } : n)));
+    try {
+      await api.addToAlbum(album.id, { tripId: trip.id });
+    } catch (e) {
+      console.error(e);
+      settle("error", tripSlideshowError(trip.name, album.name, "add", e));
+      return;
+    }
+    let show: SavedSlideshow;
+    try {
+      show = await api.createSlideshow(album.id, { name, trip_id: trip.id });
+    } catch (e) {
+      console.error(e);
+      settle("error", tripSlideshowError(trip.name, album.name, "make", e));
+      return;
+    }
+    settle("success", madeTripSlideshowMessage(show.name, album.name));
+    if (!coveredRef.current) setSlideshow({ albumId: show.album_id, slideshowId: show.id, tripId: trip.id });
+  };
+
+  const closeSlideshow = () => {
+    const open = slideshow;
+    setSlideshow(null);
+    if (open) setRefocus(open.tripId);
+  };
+
+  // After the editor has gone, so nothing in it takes the focus back. A trip regrouped meanwhile
+  // (a new ID) has no button to come back to.
+  useEffect(() => {
+    if (refocus === null) return;
+    slideshowButtons.current.get(refocus)?.focus();
+    setRefocus(null);
+  }, [refocus]);
 
   const dismissNotice = (id: number) => setNotices((prev) => prev.filter((n) => n.id !== id));
 
@@ -391,6 +465,23 @@ export function TripsPage() {
                     Add to album…
                   </button>
                   <button
+                    ref={(el) => {
+                      if (el) slideshowButtons.current.set(trip.id, el);
+                      else slideshowButtons.current.delete(trip.id);
+                    }}
+                    className={TEXT_BUTTON_CLASS}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      // A trip the server would refuse is said at once, before an album is chosen
+                      // (or made) and the trip added to it.
+                      const refusal = tripSlideshowRefusal(trip.name, trip.media_count);
+                      if (refusal !== null) notify("error", refusal);
+                      else setSlideshowTrip(trip);
+                    }}
+                  >
+                    Make a slideshow…
+                  </button>
+                  <button
                     className={TEXT_BUTTON_CLASS}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -444,6 +535,15 @@ export function TripsPage() {
         description="Adds the trip's current media. Adding it again later picks up new items."
         defaultName={pickerTrip?.name ?? ""}
         onPick={(album) => pickerTrip && addTripToAlbum(pickerTrip, album)}
+      />
+      <AlbumPickerDialog
+        open={slideshowTrip !== null}
+        onOpenChange={(open) => !open && setSlideshowTrip(null)}
+        title="Make a slideshow"
+        description={`The items of "${slideshowTrip?.name ?? ""}" go into the album you choose, and the slideshow is made there: every member of the album can watch it, and only you can change it.`}
+        defaultName={slideshowTrip?.name ?? ""}
+        confirmLabel="Make slideshow"
+        onPick={(album) => slideshowTrip && makeTripSlideshow(slideshowTrip, album)}
       />
       <ShiftTimesDialog
         open={shiftTrip !== null}
@@ -515,6 +615,20 @@ export function TripsPage() {
           onClose={() => {
             setChecksOpen(false);
             void reloadTrips();
+          }}
+        />
+      )}
+      {slideshow && (
+        <SlideshowView
+          albumId={slideshow.albumId}
+          slideshowId={slideshow.slideshowId}
+          edit
+          url={null}
+          currentUserId={me.id}
+          onClose={closeSlideshow}
+          onUnavailable={(message) => {
+            closeSlideshow();
+            notify("error", message);
           }}
         />
       )}

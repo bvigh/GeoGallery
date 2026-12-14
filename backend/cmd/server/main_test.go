@@ -104,6 +104,7 @@ func newTestRouter(t *testing.T) http.Handler {
 		checks:     handlers.NewChecksHandler(refusingPool(t), time.Hour),
 		clockRules: handlers.NewCameraClockRuleHandler(nil),
 		settings:   handlers.NewSettingsHandler(refusingPool(t), ingest.CameraZone{}),
+		slideshows: handlers.NewSlideshowHandler(refusingPool(t), nil),
 	}
 	return newRouter(cop, auth.New(store, nil, cfg), h)
 }
@@ -228,6 +229,28 @@ func TestRouter_AuthWiring(t *testing.T) {
 		{"session shifts times, no body", http.MethodPost, "/api/media/shift-time", false, userSession, nil, http.StatusBadRequest},
 		{"anonymous sets taken_at", http.MethodPatch, "/api/media/" + mediaID + "/taken-at", false, "", nil, http.StatusUnauthorized},
 		{"anonymous shifts times", http.MethodPost, "/api/media/shift-time", false, "", nil, http.StatusUnauthorized},
+
+		// Saved slideshows are open to tokens, but deleting one needs a session, as deleting an album
+		// does. The slideshow handler's pool refuses every connection, so a 500 shows a request
+		// reached it, and a 400 or 404 that the handler checks its input before the database.
+		{"token lists slideshows", http.MethodGet, "/api/albums/" + mediaID + "/slideshows", true, "", nil, http.StatusInternalServerError},
+		{"token lists slideshows, malformed id", http.MethodGet, "/api/albums/" + badID + "/slideshows", true, "", nil, http.StatusNotFound},
+		{"token creates slideshow, no body", http.MethodPost, "/api/albums/" + mediaID + "/slideshows", true, "", nil, http.StatusBadRequest},
+		{"token creates slideshow, trip in the query", http.MethodPost, "/api/albums/" + mediaID + "/slideshows?trip_id=" + mediaID,
+			true, "", nil, http.StatusBadRequest},
+		{"token reads slideshow", http.MethodGet, "/api/slideshows/" + mediaID, true, "", nil, http.StatusInternalServerError},
+		{"token reads slideshow, another include", http.MethodGet, "/api/slideshows/" + mediaID + "?include=url", true, "", nil, http.StatusBadRequest},
+		{"token saves slideshow, no body", http.MethodPut, "/api/slideshows/" + mediaID, true, "", nil, http.StatusBadRequest},
+		{"token saves slideshow, malformed id", http.MethodPut, "/api/slideshows/" + badID, true, "", nil, http.StatusNotFound},
+		{"token deletes slideshow", http.MethodDelete, "/api/slideshows/" + mediaID, true, "", nil, http.StatusForbidden},
+		{"session reads slideshow", http.MethodGet, "/api/slideshows/" + mediaID, false, userSession, nil, http.StatusInternalServerError},
+		{"session deletes slideshow", http.MethodDelete, "/api/slideshows/" + mediaID, false, userSession, nil, http.StatusInternalServerError},
+		{"session deletes slideshow, malformed id", http.MethodDelete, "/api/slideshows/" + badID, false, userSession, nil, http.StatusNotFound},
+		{"anonymous slideshows", http.MethodGet, "/api/albums/" + mediaID + "/slideshows", false, "", nil, http.StatusUnauthorized},
+		{"anonymous slideshow create", http.MethodPost, "/api/albums/" + mediaID + "/slideshows", false, "", nil, http.StatusUnauthorized},
+		{"anonymous slideshow", http.MethodGet, "/api/slideshows/" + mediaID, false, "", nil, http.StatusUnauthorized},
+		{"anonymous slideshow save", http.MethodPut, "/api/slideshows/" + mediaID, false, "", nil, http.StatusUnauthorized},
+		{"anonymous slideshow delete", http.MethodDelete, "/api/slideshows/" + mediaID, false, "", nil, http.StatusUnauthorized},
 
 		{"session lists tokens", http.MethodGet, "/api/tokens", false, userSession, nil, http.StatusOK},
 		{"non-admin session admin route", http.MethodGet, "/api/admin/users", false, userSession, nil, http.StatusForbidden},

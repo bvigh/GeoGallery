@@ -20,10 +20,15 @@ import type {
   MediaItem,
   MediaUrls,
   MyStorage,
+  NewSlideshowInput,
   OrientationKeyframe,
   ProvenanceResponse,
+  SavedSlideshow,
   SetTakenAtResult,
   ShiftTimesResult,
+  SlideshowSaveInput,
+  SlideshowSaveResult,
+  SlideshowSummary,
   TakenAtZone,
   UploadResponse,
   UserSettings,
@@ -499,6 +504,71 @@ async function leaveChallenge(id: string): Promise<void> {
   if (!res.ok) throw new ApiError(`POST ${path} failed: ${res.status}`, res.status);
 }
 
+// ── Saved slideshows (#103) ──────────────────────────────────────────────────
+
+// The 409 codes of PUT /api/slideshows/{id}, in ApiError.reason: the slideshow was saved from
+// elsewhere since `version` (the editor stops and offers to reload), or an item left the album
+// while the save ran (the editor saves again).
+export const SLIDESHOW_STALE = "stale_version";
+export const SLIDESHOW_ITEMS_CHANGED = "items_changed";
+
+// The album's slideshows, newest first. A 404: the album is gone or the caller is not a member.
+async function listSlideshows(albumId: string, signal?: AbortSignal): Promise<SlideshowSummary[]> {
+  return (await getCancellable<SlideshowSummary[] | null>(`/albums/${albumId}/slideshows`, signal)) ?? [];
+}
+
+// Makes a slideshow of the album's items that the input selects, by capture time. A refusal says
+// why in ApiError.reason: a 400's body, or a 409's when the selection holds no item or more than a
+// slideshow takes. A 404: the album, or the trip, is not the caller's to use.
+function createSlideshow(albumId: string, input: NewSlideshowInput): Promise<SavedSlideshow> {
+  const path = withQuery(`/albums/${albumId}/slideshows`, {
+    from_date: input.from_date ?? "",
+    to_date: input.to_date ?? "",
+    media_type: input.media_types ?? [],
+    owner: input.owner ?? "",
+  });
+  const body: { name: string; trip_id?: string } = { name: input.name };
+  if (input.trip_id) body.trip_id = input.trip_id;
+  return sendWithReason<SavedSlideshow>("POST", path, body, [400, 409]);
+}
+
+// One slideshow with its entries in order, to a member of its album (else 404). includeTiles adds
+// each entry's item tile, for the editor's strip.
+function getSlideshow(
+  id: string,
+  { includeTiles = false, signal }: { includeTiles?: boolean; signal?: AbortSignal } = {}
+): Promise<SavedSlideshow> {
+  return getCancellable<SavedSlideshow>(`/slideshows/${id}`, signal, includeTiles ? { include: "tile" } : undefined);
+}
+
+// Replaces the whole slideshow (its author only: else 403, or 404 to a non-member). A 400's reason
+// is plain text; a 409's is SLIDESHOW_STALE or SLIDESHOW_ITEMS_CHANGED.
+async function saveSlideshow(id: string, input: SlideshowSaveInput, signal?: AbortSignal): Promise<SlideshowSaveResult> {
+  const path = `/slideshows/${id}`;
+  const res = await request(path, { ...jsonInit("PUT", input), signal });
+  if (!res.ok) {
+    let reason: string | null = null;
+    if (res.status === 409) {
+      try {
+        const data: unknown = await res.json();
+        const code = typeof data === "object" && data !== null ? (data as { error?: unknown }).error : null;
+        reason = typeof code === "string" ? code : null;
+      } catch {
+        reason = null;
+      }
+    } else {
+      reason = await refusalReason(res, [400]);
+    }
+    throw new ApiError(`PUT ${path} failed: ${res.status}`, res.status, reason);
+  }
+  return res.json();
+}
+
+// The author or the album's owner deletes it (403 for anyone else in the album).
+function deleteSlideshow(id: string): Promise<void> {
+  return del(`/slideshows/${id}`);
+}
+
 export const api = {
   get,
   post,
@@ -556,4 +626,9 @@ export const api = {
   guessChallenge,
   deleteChallenge,
   leaveChallenge,
+  listSlideshows,
+  createSlideshow,
+  getSlideshow,
+  saveSlideshow,
+  deleteSlideshow,
 };

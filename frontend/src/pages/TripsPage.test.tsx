@@ -10,8 +10,9 @@ import { TripsPage } from "./TripsPage";
 import { AuthContext } from "@/components/auth/AuthContext";
 import type * as Gallery from "@/components/MediaGalleryOverlay";
 import type * as Grid from "@/components/grid/MediaGrid";
+import type * as SlideshowViewModule from "@/components/slideshow/SlideshowView";
 import { FOLLOWUP_FAILED_SHIFT, SHIFT_OUTCOME_UNKNOWN } from "@/lib/timeEdit";
-import type { Album, CurrentUser, MediaItem, Trip } from "../types";
+import type { Album, CurrentUser, MediaItem, SavedSlideshow, Trip } from "../types";
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
@@ -29,6 +30,7 @@ vi.mock("../api/client", async (importOriginal) => {
       // The real shift dialog.
       listMedia: vi.fn(),
       shiftTimes: vi.fn(),
+      createSlideshow: vi.fn(),
     },
   };
 });
@@ -91,8 +93,34 @@ vi.mock("@/components/MediaGalleryOverlay", async () => {
   };
 });
 
+// The real view loads the slideshow and hosts the editor; the page only decides its props. It holds
+// a history entry and takes the focus, as the real one does.
+type SlideshowViewProps = ComponentProps<typeof SlideshowViewModule.SlideshowView>;
+const slideshowView = vi.hoisted(() => ({ props: null as SlideshowViewProps | null }));
+vi.mock("@/components/slideshow/SlideshowView", async () => {
+  const { useEffect, useRef } = await import("react");
+  const { useCloseOnBack } = await import("@/lib/history");
+  return {
+    SlideshowView: (props: SlideshowViewProps) => {
+      slideshowView.props = props;
+      useCloseOnBack(props.onClose, true, props.url);
+      const ref = useRef<HTMLDivElement>(null);
+      useEffect(() => ref.current?.focus(), []);
+      return <div ref={ref} tabIndex={-1} data-testid="slideshow" />;
+    },
+  };
+});
+
 const mockApi = api as unknown as Record<
-  "get" | "patch" | "listAlbums" | "createAlbum" | "addToAlbum" | "checks" | "listMedia" | "shiftTimes",
+  | "get"
+  | "patch"
+  | "listAlbums"
+  | "createAlbum"
+  | "addToAlbum"
+  | "checks"
+  | "listMedia"
+  | "shiftTimes"
+  | "createSlideshow",
   ReturnType<typeof vi.fn>
 >;
 
@@ -216,9 +244,22 @@ async function openPickerForIceland() {
   return dialog;
 }
 
+// The "Make a slideshow…" picker of a card, Iceland 2024's by default (the first card).
+async function openSlideshowPicker(index = 0) {
+  await screen.findByText("Iceland 2024");
+  await userEvent.click(screen.getAllByRole("button", { name: "Make a slideshow…" })[index]);
+  const dialog = await screen.findByRole("dialog", { name: "Make a slideshow" });
+  await within(dialog).findByRole("radio", { name: "New album" });
+  return dialog;
+}
+
+// The slideshow the server makes of a trip in an album.
+const madeShow = (albumId: string, name: string) => ({ id: "s1", album_id: albumId, name }) as SavedSlideshow;
+
 describe("TripsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    slideshowView.props = null;
     gallery.props = null;
     gallery.ownsEntry = false;
     gallery.openNested = null;
@@ -231,6 +272,9 @@ describe("TripsPage", () => {
     mockApi.listAlbums.mockResolvedValue([family]);
     mockApi.createAlbum.mockResolvedValue(makeAlbum({ id: "a-new", name: "Iceland 2024" }));
     mockApi.addToAlbum.mockResolvedValue({ added: 42 });
+    mockApi.createSlideshow.mockImplementation((albumId: string, input: { name: string }) =>
+      Promise.resolve(madeShow(albumId, input.name))
+    );
   });
 
   afterEach(async () => {
@@ -667,6 +711,250 @@ describe("TripsPage", () => {
     expect(screen.queryByTestId("gallery")).not.toBeInTheDocument();
   });
 
+  describe("a slideshow of a trip", () => {
+    const depth = () => (window.history.state as Record<string, unknown> | null)?.[BACK_DEPTH_KEY] ?? 0;
+    const makeButton = (trip: string) => within(card(trip)).getByRole("button", { name: "Make a slideshow…" });
+
+    it("asks for an album, named after the trip, without opening the trip", async () => {
+      renderPage();
+      const dialog = await openSlideshowPicker();
+
+      expect(within(dialog).getByText(/The items of "Iceland 2024" go into the album you choose/)).toBeInTheDocument();
+      expect(within(dialog).getByRole("textbox", { name: "New album name" })).toHaveValue("Iceland 2024");
+      expect(within(dialog).getByRole("button", { name: "Make slideshow" })).toBeInTheDocument();
+      // Clicks on the card's button and inside the dialog never reach the card.
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      expect(tripView("Iceland 2024")).toBeNull();
+    });
+
+    it("adds the trip to the album, makes the slideshow there and opens it in the editor, with no URL of its own", async () => {
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+
+      expect(await screen.findByTestId("slideshow")).toBeInTheDocument();
+      expect(mockApi.addToAlbum).toHaveBeenCalledWith("a1", { tripId: "t1" });
+      expect(mockApi.createSlideshow).toHaveBeenCalledWith("a1", { name: "Iceland 2024", trip_id: "t1" });
+      // The trip first: a slideshow is made of the album's items.
+      expect(mockApi.addToAlbum.mock.invocationCallOrder[0]).toBeLessThan(
+        mockApi.createSlideshow.mock.invocationCallOrder[0]
+      );
+      expect(mockApi.createAlbum).not.toHaveBeenCalled();
+      expect(slideshowView.props).toMatchObject({
+        albumId: "a1",
+        slideshowId: "s1",
+        edit: true,
+        url: null,
+        currentUserId: "u-me",
+      });
+      expect(screen.getByRole("status")).toHaveTextContent(
+        'Made the slideshow "Iceland 2024" in "Family". Find it under the album\'s Slideshows on the Albums page.'
+      );
+      // An entry of its own under the page's URL, so back closes it and never switches tabs.
+      expect(window.location.pathname).toBe("/trips");
+      expect(depth()).toBe(1);
+      expect(screen.getByTestId("slideshow")).toHaveFocus();
+      expect(tripView()).toBeNull();
+    });
+
+    it("makes the album first when a new one is chosen", async () => {
+      mockApi.listAlbums.mockResolvedValue([]);
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+
+      expect(await screen.findByTestId("slideshow")).toBeInTheDocument();
+      expect(mockApi.createAlbum).toHaveBeenCalledWith("Iceland 2024");
+      expect(mockApi.addToAlbum).toHaveBeenCalledWith("a-new", { tripId: "t1" });
+      expect(mockApi.createSlideshow).toHaveBeenCalledWith("a-new", { name: "Iceland 2024", trip_id: "t1" });
+      expect(slideshowView.props).toMatchObject({ albumId: "a-new", slideshowId: "s1" });
+    });
+
+    it("gives the focus back to the card's button when the editor closes, by back or by its own Close", async () => {
+      renderPage();
+      let dialog = await openSlideshowPicker(1);
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+      await screen.findByTestId("slideshow");
+
+      await traverse(-1);
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      expect(makeButton("Tokyo Winter")).toHaveFocus();
+      expect(depth()).toBe(0);
+
+      dialog = await openSlideshowPicker(0);
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+      await screen.findByTestId("slideshow");
+      act(() => slideshowView.props!.onClose());
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      expect(makeButton("Iceland 2024")).toHaveFocus();
+      await settleHistory();
+      expect(depth()).toBe(0);
+      expect(window.location.pathname).toBe("/trips");
+    });
+
+    it("says why when the slideshow cannot be opened", async () => {
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+      await screen.findByTestId("slideshow");
+
+      act(() => slideshowView.props!.onUnavailable("That slideshow is not available."));
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent("That slideshow is not available.");
+      expect(makeButton("Iceland 2024")).toHaveFocus();
+    });
+
+    it("shows the slideshow as pending until it is made", async () => {
+      let resolve!: (show: SavedSlideshow) => void;
+      mockApi.createSlideshow.mockReturnValue(new Promise((r) => (resolve = r)));
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+
+      const status = await screen.findByRole("status");
+      expect(status).toHaveTextContent('Making a slideshow of "Iceland 2024" in "Family"…');
+      expect(within(status).queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+
+      await act(async () => resolve(madeShow("a1", "Iceland 2024")));
+      expect(screen.getByTestId("slideshow")).toBeInTheDocument();
+      expect(within(screen.getByRole("status")).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+    });
+
+    it("only announces a slideshow made while the user went on to a trip's grid", async () => {
+      let resolve!: (show: SavedSlideshow) => void;
+      mockApi.createSlideshow.mockReturnValue(new Promise((r) => (resolve = r)));
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+      await openTrip("Tokyo Winter");
+
+      await act(async () => resolve(madeShow("a1", "Iceland 2024")));
+      expect(screen.getByRole("status")).toHaveTextContent('Made the slideshow "Iceland 2024" in "Family".');
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      expect(tripView("Tokyo Winter")).toBeInTheDocument();
+    });
+
+    it.each([
+      {
+        name: "the trip could not be added (a 404)",
+        add: new ApiError("POST /albums/a1/media failed: 404", 404),
+        make: null,
+        want: 'Could not add "Iceland 2024" to "Family", so no slideshow was made: the album or the trip is no longer available.',
+      },
+      {
+        name: "the trip could not be added (another failure)",
+        add: new ApiError("POST /albums/a1/media failed: 500", 500),
+        make: null,
+        want: 'Could not add "Iceland 2024" to "Family", so no slideshow was made.',
+      },
+      {
+        name: "the slideshow was refused with a reason (a 409)",
+        add: null,
+        make: new ApiError("POST failed: 409", 409, "This selection has 1,450 items. A slideshow holds at most 1,000."),
+        want: '"Iceland 2024" is in "Family", but the slideshow was not made: This selection has 1,450 items. A slideshow holds at most 1,000.',
+      },
+      {
+        name: "the album or the trip went meanwhile (a 404)",
+        add: null,
+        make: new ApiError("POST failed: 404", 404),
+        want: '"Iceland 2024" is in "Family", but the slideshow was not made: the album or the trip is no longer available.',
+      },
+      {
+        name: "the slideshow failed otherwise",
+        add: null,
+        make: new ApiError("POST failed: 500", 500),
+        want: '"Iceland 2024" is in "Family", but the slideshow was not made.',
+      },
+    ])("says so when $name, and opens nothing", async ({ add, make, want }) => {
+      if (add) mockApi.addToAlbum.mockRejectedValue(add);
+      if (make) mockApi.createSlideshow.mockRejectedValue(make);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+
+      expect((await screen.findByRole("alert")).textContent).toBe(want);
+      if (add) expect(mockApi.createSlideshow).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("slideshow")).not.toBeInTheDocument();
+      expect(depth()).toBe(0);
+    });
+
+    it.each([
+      { name: "without items", items: 0, want: '"Iceland 2024" has no items to show in a slideshow.' },
+      {
+        name: "of more items than a slideshow holds",
+        items: 1450,
+        want: '"Iceland 2024" has 1,450 items. A slideshow holds at most 1,000.',
+      },
+    ])("refuses a trip $name before an album is chosen, adding nothing", async ({ items, want }) => {
+      mockApi.get.mockResolvedValue([{ ...sampleTrips[0], media_count: items }, sampleTrips[1]]);
+      renderPage();
+      await screen.findByText("Iceland 2024");
+      const button = makeButton("Iceland 2024");
+      await userEvent.click(button);
+
+      expect((await screen.findByRole("alert")).textContent).toBe(want);
+      // No picker, so no album is made, and nothing is added or asked for.
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(mockApi.listAlbums).not.toHaveBeenCalled();
+      expect(mockApi.createAlbum).not.toHaveBeenCalled();
+      expect(mockApi.addToAlbum).not.toHaveBeenCalled();
+      expect(mockApi.createSlideshow).not.toHaveBeenCalled();
+      expect(tripView()).toBeNull();
+      expect(button).toHaveFocus();
+    });
+
+    it("asks for an album for a trip of as many items as a slideshow holds", async () => {
+      mockApi.get.mockResolvedValue([{ ...sampleTrips[0], media_count: 1000 }, sampleTrips[1]]);
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+      expect(await screen.findByTestId("slideshow")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it.each([
+      {
+        name: "a name longer than a slideshow's, cut to 200 characters as the server counts them",
+        trip: "\u{1F30B}".repeat(250),
+        want: "\u{1F30B}".repeat(200),
+      },
+      { name: "a name of spaces, the album's instead", trip: "   ", want: "Family" },
+      { name: "a name with spaces around it, trimmed", trip: "  Iceland 2024  ", want: "Iceland 2024" },
+    ])("makes the slideshow under $name", async ({ trip, want }) => {
+      mockApi.get.mockResolvedValue([{ ...sampleTrips[0], name: trip }, sampleTrips[1]]);
+      renderPage();
+      await screen.findByText("Tokyo Winter");
+      await userEvent.click(screen.getAllByRole("button", { name: "Make a slideshow…" })[0]);
+      const dialog = await screen.findByRole("dialog", { name: "Make a slideshow" });
+      await userEvent.click(await within(dialog).findByRole("radio", { name: "Family" }));
+      await userEvent.click(within(dialog).getByRole("button", { name: "Make slideshow" }));
+
+      expect(await screen.findByTestId("slideshow")).toBeInTheDocument();
+      expect(mockApi.createSlideshow).toHaveBeenCalledWith("a1", { name: want, trip_id: "t1" });
+    });
+
+    it("makes nothing when the picker is closed", async () => {
+      renderPage();
+      const dialog = await openSlideshowPicker();
+      await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(mockApi.addToAlbum).not.toHaveBeenCalled();
+      expect(mockApi.createSlideshow).not.toHaveBeenCalled();
+      expect(tripView()).toBeNull();
+    });
+  });
+
   it("cancels an edit without saving, by button or Escape", async () => {
     renderPage();
     await screen.findByText("Iceland 2024");
@@ -1043,7 +1331,7 @@ describe("TripsPage", () => {
   it("makes the card actions finger-sized on touch", async () => {
     renderPage();
     await screen.findByText("Iceland 2024");
-    for (const name of ["Add to album…", "Shift times…", "Edit"]) {
+    for (const name of ["Add to album…", "Make a slideshow…", "Shift times…", "Edit"]) {
       expect(screen.getAllByRole("button", { name })[0]).toHaveClass("touch:min-h-11", "touch:min-w-11");
     }
   });

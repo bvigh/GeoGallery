@@ -54,6 +54,8 @@ type albumItem struct {
 	// LastAddedAt is when the caller last added one of their items, for ordering the album
 	// pickers by recent use; null when none of their items is in the album.
 	LastAddedAt *time.Time `json:"last_added_at"`
+	// SlideshowCount is how many slideshows the album holds (#103), for the card's "Slideshows (N)".
+	SlideshowCount int `json:"slideshow_count"`
 }
 
 // albumSelect yields one albumItem row per album user $1 belongs to. Every member can read every
@@ -62,7 +64,8 @@ const albumSelect = `
 	SELECT a.id, a.name, a.owner_id, COALESCE(u.display_name, u.email), a.owner_id = $1,
 	       (SELECT COUNT(*) FROM album_members mm WHERE mm.album_id = a.id),
 	       s.media_count, s.start_date, s.end_date, a.created_at,
-	       (SELECT MAX(am.added_at) FROM album_media am WHERE am.album_id = a.id AND am.owner_id = $1)
+	       (SELECT MAX(am.added_at) FROM album_media am WHERE am.album_id = a.id AND am.owner_id = $1),
+	       (SELECT COUNT(*) FROM slideshows ss WHERE ss.album_id = a.id)
 	FROM albums a
 	JOIN album_members me ON me.album_id = a.id AND me.user_id = $1
 	JOIN users u ON u.id = a.owner_id
@@ -75,7 +78,7 @@ const albumSelect = `
 func scanAlbum(row pgx.Row) (albumItem, error) {
 	var a albumItem
 	err := row.Scan(&a.ID, &a.Name, &a.OwnerID, &a.OwnerName, &a.IsOwner,
-		&a.MemberCount, &a.MediaCount, &a.StartDate, &a.EndDate, &a.CreatedAt, &a.LastAddedAt)
+		&a.MemberCount, &a.MediaCount, &a.StartDate, &a.EndDate, &a.CreatedAt, &a.LastAddedAt, &a.SlideshowCount)
 	return a, err
 }
 
@@ -116,8 +119,14 @@ const (
 )
 
 func (h *AlbumHandler) role(ctx context.Context, albumID, userID string) (albumRole, error) {
+	return albumRoleFor(ctx, h.db, albumID, userID)
+}
+
+// albumRoleFor returns userID's role in album albumID: roleNone when they are not a member or
+// there is no such album. The slideshow routes check membership through it too.
+func albumRoleFor(ctx context.Context, db rowQuerier, albumID, userID string) (albumRole, error) {
 	var isOwner bool
-	err := h.db.QueryRow(ctx, `
+	err := db.QueryRow(ctx, `
 		SELECT a.owner_id = $2
 		FROM albums a JOIN album_members mem ON mem.album_id = a.id AND mem.user_id = $2
 		WHERE a.id = $1`, albumID, userID).Scan(&isOwner)
@@ -373,7 +382,7 @@ func (h *AlbumHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tag, err := h.db.Exec(r.Context(), `DELETE FROM albums WHERE id = $1 AND owner_id = $2`, id, me)
+	tag, err := h.execRemoval(r.Context(), "delete album", `DELETE FROM albums WHERE id = $1 AND owner_id = $2`, id, me)
 	if err != nil {
 		slog.Error("albums: delete failed", "album_id", id, "err", err)
 		http.Error(w, "db error", http.StatusInternalServerError)
@@ -510,7 +519,7 @@ func (h *AlbumHandler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The owner_id guard keeps the owner's own member row undeletable here whatever the checks above say.
-	tag, err := h.db.Exec(r.Context(), `
+	tag, err := h.execRemoval(r.Context(), "remove member", `
 		DELETE FROM album_members
 		WHERE album_id = $1 AND user_id = $2
 		  AND user_id <> (SELECT owner_id FROM albums WHERE id = $1)`, id, target)
@@ -680,13 +689,30 @@ func (h *AlbumHandler) RemoveMedia(w http.ResponseWriter, r *http.Request) {
 		args = append(args, me)
 	}
 
-	tag, err := h.db.Exec(r.Context(), sql, args...)
+	tag, err := h.execRemoval(r.Context(), "remove media", sql, args...)
 	if err != nil {
 		slog.Error("albums: remove media failed", "album_id", id, "err", err)
 		http.Error(w, "db error", http.StatusInternalServerError)
 		return
 	}
 	writeAlbumJSON(w, http.StatusOK, map[string]int64{"removed": tag.RowsAffected()})
+}
+
+// execRemoval runs one of the statements that take rows out of an album: removing items, a member
+// or the album. It runs again while Postgres aborts it as a deadlock victim (retryOnDeadlock),
+// because it can deadlock with a slideshow's save or create. Those lock the album_media rows they
+// keep FOR KEY SHARE in media_id order (slideshowItemsLockSQL, slideshowSelectionInsertSQL), a save
+// after its slideshow's row. Removing items deletes album_media rows in the order its scan meets
+// them, and removing a member or the album deletes their album_media rows before the slideshows its
+// cascade reaches next, so no order of the rows avoids it. Removing items or a member can also
+// deadlock with a slideshow's delete, whose cascade takes the slideshow's entries by position while
+// theirs takes them item by item; that delete runs again too (SlideshowHandler.Delete). Each is one
+// statement in a transaction of its own: an aborted run removed nothing, so a retry removes once
+// and the count is right.
+func (h *AlbumHandler) execRemoval(ctx context.Context, what, sql string, args ...any) (pgconn.CommandTag, error) {
+	return retryOnDeadlock("albums: "+what, func() (pgconn.CommandTag, error) {
+		return h.db.Exec(ctx, sql, args...)
+	})
 }
 
 // MediaAlbums lists the albums the caller belongs to that hold media {id}. Only an item's owner

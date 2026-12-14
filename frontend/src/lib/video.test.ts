@@ -63,4 +63,16 @@ describe("useVideoDecodeCheck", () => {
     act(() => result.current.handlers.onError(event(fakeVideo({ errorCode: 4 }))));
     expect(result.current.unsupported).toBe(true);
   });
+
+  it("checks an element it is handed, for a video outside the document", () => {
+    const { result, rerender } = renderHook(({ src }) => useVideoDecodeCheck(src), {
+      initialProps: { src: "https://s3.example/a" },
+    });
+    act(() => result.current.check(fakeVideo({ readyState: 4, videoWidth: 5760 })));
+    expect(result.current.unsupported).toBe(false);
+    act(() => result.current.check(fakeVideo({ readyState: 2 })));
+    expect(result.current.unsupported).toBe(true);
+    rerender({ src: "https://s3.example/b" });
+    expect(result.current.unsupported).toBe(false);
+  });
 });

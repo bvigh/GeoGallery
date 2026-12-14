@@ -6,6 +6,8 @@
 //   /library  /library?item=<media id>
 //   /trips    /trips/<trip id>    /trips/<trip id>?item=<media id>
 //   /albums   /albums/<album id>  /albums/<album id>?item=<media id>
+//             /albums/<album id>/slideshows/<slideshow id>        (plays a saved slideshow)
+//             /albums/<album id>/slideshows/<slideshow id>/edit   (its editor)
 //   /game     /game/<challenge id>
 //   /upload  /settings  /admin
 //
@@ -21,6 +23,14 @@ export type GalleryTab = "library" | "trips" | "albums";
 // The tabs of a trip or an album: its grid has a URL of its own, under the gallery's.
 export type CollectionTab = "trips" | "albums";
 
+// A saved slideshow open over the Albums page (#103): played, or in its editor. It opens above the
+// page's entry, not above the album's grid.
+export interface SlideshowRoute {
+  albumId: string;
+  slideshowId: string;
+  edit: boolean;
+}
+
 export interface Route {
   tab: Tab;
   // The trip (Trips) or album (Albums) whose grid is open, or the open challenge (Game); null
@@ -29,6 +39,9 @@ export interface Route {
   // The current item of the gallery open over the Library or a grid; null without a gallery, or
   // when it is not known yet.
   itemId: string | null;
+  // Albums only: the saved slideshow open over the page. collectionId and itemId are then null, so
+  // nothing reads a slideshow's URL as a grid's.
+  slideshow?: SlideshowRoute | null;
 }
 
 const PATHS: Record<Tab, string> = {
@@ -68,10 +81,15 @@ export function challengeRoute(challengeId: string): Route {
   return { tab: "game", collectionId: challengeId, itemId: null };
 }
 
+// A saved slideshow of an album, played or in its editor.
+export function slideshowRoute(albumId: string, slideshowId: string, edit = false): Route {
+  return { tab: "albums", collectionId: null, itemId: null, slideshow: { albumId, slideshowId, edit } };
+}
+
 // Lenient: an unknown path is the map, and parts that do not fit are ignored. routeUrl gives the
 // canonical form.
 export function parseRoute(pathname: string, search: string): Route {
-  const [first = "", second] = pathname.split("/").filter((part) => part !== "");
+  const [first = "", second, third, fourth, fifth] = pathname.split("/").filter((part) => part !== "");
   const tab = TABS.find((t) => PATHS[t] === `/${first}`) ?? "map";
   const itemId = () => uuid(new URLSearchParams(search).get("item"));
   if (tab === "library") return galleryRoute(tab, null, itemId());
@@ -79,11 +97,21 @@ export function parseRoute(pathname: string, search: string): Route {
   const collectionId = uuid(second);
   if (collectionId === null) return tabRoute(tab);
   if (tab === "game") return challengeRoute(collectionId);
+  if (tab === "albums" && third === "slideshows") {
+    // A slideshow's URL that does not fit (a mangled ID, a part too many) opens the album's grid.
+    const slideshowId = uuid(fourth);
+    if (slideshowId !== null && (fifth === undefined || fifth === "edit")) {
+      return slideshowRoute(collectionId, slideshowId, fifth === "edit");
+    }
+    return galleryRoute(tab, collectionId);
+  }
   return galleryRoute(tab, collectionId, itemId());
 }
 
 export function routeUrl(route: Route): string {
   const path = PATHS[route.tab];
+  const show = route.tab === "albums" ? route.slideshow : null;
+  if (show) return `${path}/${show.albumId}/slideshows/${show.slideshowId}${show.edit ? "/edit" : ""}`;
   const item = route.itemId === null ? "" : `?item=${route.itemId}`;
   if (route.tab === "library") return path + item;
   if (route.collectionId === null) return path;
@@ -91,11 +119,13 @@ export function routeUrl(route: Route): string {
 }
 
 // The URLs of the views a route opens over its tab's page, outermost first: a trip's or an album's
-// grid and the gallery over it, the Library's gallery, a challenge. Empty for the page alone.
+// grid and the gallery over it, the Library's gallery, a challenge, a saved slideshow (alone, over
+// the Albums page). Empty for the page alone.
 export function viewUrls(route: Route): string[] {
+  if (route.tab === "albums" && route.slideshow) return [routeUrl(route)];
   const urls: string[] = [];
-  const page = routeUrl({ ...route, collectionId: null, itemId: null });
-  const collection = routeUrl({ ...route, itemId: null });
+  const page = routeUrl({ ...route, collectionId: null, itemId: null, slideshow: null });
+  const collection = routeUrl({ ...route, itemId: null, slideshow: null });
   if (collection !== page) urls.push(collection);
   const full = routeUrl(route);
   if (full !== collection) urls.push(full);

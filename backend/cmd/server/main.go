@@ -493,6 +493,7 @@ type routeHandlers struct {
 	checks     *handlers.ChecksHandler
 	clockRules *handlers.CameraClockRuleHandler
 	settings   *handlers.SettingsHandler
+	slideshows *handlers.SlideshowHandler
 }
 
 func serve() {
@@ -544,6 +545,7 @@ func serve() {
 		checks:     handlers.NewChecksHandler(pool, matchWindow),
 		clockRules: handlers.NewCameraClockRuleHandler(pool),
 		settings:   handlers.NewSettingsHandler(pool, cameraZone(cfg)),
+		slideshows: handlers.NewSlideshowHandler(pool, s3Client),
 	}
 
 	// Tiles and previews (#98) are made in the background, one item at a time. Without the tools
@@ -613,6 +615,14 @@ func newRouter(cop *http.CrossOriginProtection, authH *auth.Auth, h routeHandler
 			r.Post("/albums/{id}/media/remove", h.albums.RemoveMedia)
 			r.Get("/media/{id}/albums", h.albums.MediaAlbums)
 
+			// Saved slideshows (#103). A slideshow shows an album's members only items they read
+			// already, and making or editing one changes no media, so tokens may use these, as they
+			// may add items to an album. Deleting one needs a session, as deleting an album does.
+			r.Get("/albums/{id}/slideshows", h.slideshows.List)
+			r.Post("/albums/{id}/slideshows", h.slideshows.Create)
+			r.Get("/slideshows/{id}", h.slideshows.Get)
+			r.Put("/slideshows/{id}", h.slideshows.Update)
+
 			// Playing a challenge. A round shows only media the caller can read anyway, and a guess
 			// is the caller's own, so tokens may use these.
 			r.Get("/challenges", h.challenges.List)
@@ -653,6 +663,9 @@ func newRouter(cop *http.CrossOriginProtection, authH *auth.Auth, h routeHandler
 				r.Post("/albums/{id}/members", h.albums.AddMember)
 				r.Delete("/albums/{id}/members/{user_id}", h.albums.RemoveMember)
 				r.Get("/users", h.albums.ListUsers)
+				// Deleting a slideshow removes the author's work for every member of its album, for
+				// good: never via token, as deleting an album.
+				r.Delete("/slideshows/{id}", h.slideshows.Delete)
 				// Making a challenge names other users as its players, who then see each other's
 				// names and scores; deleting or leaving one drops scores for good: never via token.
 				r.Post("/challenges", h.challenges.Create)

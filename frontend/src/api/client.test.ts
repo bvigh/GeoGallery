@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { api, ApiError } from "@/api/client";
+import { api, ApiError, SLIDESHOW_ITEMS_CHANGED, SLIDESHOW_STALE } from "@/api/client";
 import type { MediaItem } from "@/types";
 
 function response(status: number, body: unknown = {}) {
@@ -1116,6 +1116,165 @@ describe("api client", () => {
       fetchMock.mockResolvedValue(response(401));
       await expect(call()).rejects.toMatchObject({ status: 401 });
       expect(assign).toHaveBeenCalledWith("/api/auth/login?return_to=" + encodeURIComponent("/trips?x=1"));
+    });
+  });
+
+  describe("slideshows", () => {
+    const summary = { id: "s1", album_id: "a1", name: "Lake", is_author: true, entry_count: 2, length_s: 10 };
+    const show = { ...summary, album_name: "Summer", version: 3, entries: [] };
+    const noBody = () => ({ status: 204, ok: true, json: async () => { throw new Error("no body"); } });
+    const input = {
+      version: 3,
+      name: "Lake",
+      photo_s: 5,
+      transition: "fade" as const,
+      auto_motion: true,
+      video_sound: true,
+      trail: true,
+      entries: [{ media_id: "m1", duration_s: null, clip_start_s: null, clip_end_s: null, sound: null, motion: null }],
+    };
+
+    it.each([
+      {
+        name: "listSlideshows()",
+        call: () => api.listSlideshows("a1"),
+        reply: response(200, [summary]),
+        url: "/api/albums/a1/slideshows",
+        method: undefined,
+        body: undefined,
+        want: [summary],
+      },
+      {
+        name: "createSlideshow() with the filters in the query and the trip in the body",
+        call: () =>
+          api.createSlideshow("a1", {
+            name: "Lake",
+            trip_id: "t1",
+            from_date: "2024-05-01",
+            to_date: "2024-05-31",
+            media_types: ["photo", "video"],
+            owner: "mine",
+          }),
+        reply: response(201, show),
+        url: "/api/albums/a1/slideshows?from_date=2024-05-01&to_date=2024-05-31&media_type=photo&media_type=video&owner=mine",
+        method: "POST",
+        body: { name: "Lake", trip_id: "t1" },
+        want: show,
+      },
+      {
+        name: "createSlideshow() of all the album's items",
+        call: () => api.createSlideshow("a1", { name: "Everything" }),
+        reply: response(201, show),
+        url: "/api/albums/a1/slideshows",
+        method: "POST",
+        body: { name: "Everything" },
+        want: show,
+      },
+      {
+        name: "saveSlideshow()",
+        call: () => api.saveSlideshow("s1", input),
+        reply: response(200, { ...show, version: 4, dropped: 0 }),
+        url: "/api/slideshows/s1",
+        method: "PUT",
+        body: input,
+        want: { ...show, version: 4, dropped: 0 },
+      },
+      {
+        name: "deleteSlideshow() accepts a 204",
+        call: () => api.deleteSlideshow("s1"),
+        reply: noBody(),
+        url: "/api/slideshows/s1",
+        method: "DELETE",
+        body: undefined,
+        want: undefined,
+      },
+    ])("$name", async ({ call, reply, url, method, body, want }) => {
+      fetchMock.mockResolvedValue(reply);
+      await expect(call()).resolves.toEqual(want);
+      const [gotUrl, init] = fetchMock.mock.calls[0];
+      expect(gotUrl).toBe(url);
+      expect(init.method).toBe(method);
+      if (body === undefined) {
+        expect(init.body).toBeUndefined();
+      } else {
+        expect(init.headers).toEqual({ "Content-Type": "application/json" });
+        expect(JSON.parse(init.body)).toEqual(body);
+      }
+    });
+
+    it("listSlideshows() turns a null list into [] and passes the abort signal", async () => {
+      const signal = new AbortController().signal;
+      fetchMock.mockResolvedValue(response(200, null));
+      await expect(api.listSlideshows("a1", signal)).resolves.toEqual([]);
+      expect(fetchMock).toHaveBeenCalledWith("/api/albums/a1/slideshows", { signal });
+    });
+
+    it("getSlideshow() asks for tiles only when told to, with the abort signal", async () => {
+      const signal = new AbortController().signal;
+      fetchMock.mockResolvedValue(response(200, show));
+      await expect(api.getSlideshow("s1")).resolves.toEqual(show);
+      await expect(api.getSlideshow("s1", { includeTiles: true, signal })).resolves.toEqual(show);
+      expect(fetchMock.mock.calls).toEqual([
+        ["/api/slideshows/s1", { signal: undefined }],
+        ["/api/slideshows/s1?include=tile", { signal }],
+      ]);
+    });
+
+    it.each([
+      { status: 409, reason: "This selection has 1,450 items. A slideshow holds at most 1,000." },
+      { status: 400, reason: "trip_id and album_id do not go in the query" },
+    ])("createSlideshow() carries the reason of a $status", async ({ status, reason }) => {
+      fetchMock.mockResolvedValue({ ...response(status), text: async () => reason + "\n" });
+      await expect(api.createSlideshow("a1", { name: "x" })).rejects.toMatchObject({ status, reason });
+    });
+
+    it("createSlideshow() has no reason for a 404", async () => {
+      const text = vi.fn(async () => "trip not found");
+      fetchMock.mockResolvedValue({ ...response(404), text });
+      await expect(api.createSlideshow("a1", { name: "x", trip_id: "t9" })).rejects.toMatchObject({ status: 404, reason: null });
+      expect(text).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { body: { error: "stale_version", version: 7 }, reason: SLIDESHOW_STALE },
+      { body: { error: "items_changed" }, reason: SLIDESHOW_ITEMS_CHANGED },
+      { body: "not json", reason: null },
+      { body: { error: 7 }, reason: null },
+    ])("saveSlideshow() puts a 409's code in the reason: $reason", async ({ body, reason }) => {
+      const json = typeof body === "string" ? async () => { throw new SyntaxError(body); } : async () => body;
+      fetchMock.mockResolvedValue({ status: 409, ok: false, json });
+      await expect(api.saveSlideshow("s1", input)).rejects.toMatchObject({ status: 409, reason });
+    });
+
+    it("saveSlideshow() carries a 400's plain-text reason, and none for other statuses", async () => {
+      fetchMock.mockResolvedValue({ ...response(400), text: async () => "entry 3: duration_s must be 0.5 to 600 seconds\n" });
+      await expect(api.saveSlideshow("s1", input)).rejects.toMatchObject({
+        status: 400,
+        reason: "entry 3: duration_s must be 0.5 to 600 seconds",
+        message: "PUT /slideshows/s1 failed: 400",
+      });
+      const text = vi.fn(async () => "only the slideshow's author can change it");
+      for (const status of [403, 404, 500]) {
+        fetchMock.mockResolvedValue({ ...response(status), text });
+        await expect(api.saveSlideshow("s1", input)).rejects.toMatchObject({ status, reason: null });
+      }
+      expect(text).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { name: "listSlideshows()", call: () => api.listSlideshows("a1") },
+      { name: "getSlideshow()", call: () => api.getSlideshow("s1") },
+      { name: "saveSlideshow()", call: () => api.saveSlideshow("s1", input) },
+      { name: "deleteSlideshow()", call: () => api.deleteSlideshow("s1") },
+    ])("$name redirects to login on 401", async ({ call }) => {
+      fetchMock.mockResolvedValue(response(401));
+      await expect(call()).rejects.toMatchObject({ status: 401 });
+      expect(assign).toHaveBeenCalledWith("/api/auth/login?return_to=" + encodeURIComponent("/trips?x=1"));
+    });
+
+    it("deleteSlideshow() rejects with a 403 for another member", async () => {
+      fetchMock.mockResolvedValue(response(403));
+      await expect(api.deleteSlideshow("s1")).rejects.toMatchObject({ status: 403, message: "DELETE /slideshows/s1 failed: 403" });
     });
   });
 });
