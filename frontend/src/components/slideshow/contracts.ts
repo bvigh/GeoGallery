@@ -1,6 +1,8 @@
 // The contracts between the parts of the slideshow player: the preloader (preload.ts), a slide
-// (slides.ts) and the engine (show.ts). Types only.
-import type { OrientationKeyframe, SlideshowEntry, SlideshowSettings } from "@/types";
+// (slides.ts) and the engine (show.ts), and what the saved slideshow's editor does with a slide
+// beyond what the show does (SlideEdit). Types only.
+import type { CameraPath, OrientationKeyframe, SlideshowEntry, SlideshowSettings } from "@/types";
+import type { StageView } from "@/lib/cameraPath";
 import type { ShowState, SlideFailure, SlideKind, UserShowEvent } from "@/lib/slideshow";
 
 // ── Preloader ────────────────────────────────────────────────────────────────
@@ -72,6 +74,35 @@ export interface Slide {
   // Removes the layer, disposes a sphere's context and texture, and leaves the media element
   // detached and untouched. Idempotent.
   dispose(): void;
+  // What the editor does beyond the show (#104). Every slide has it; the player never calls it.
+  // Optional, so a stand-in slide of a test needs none.
+  readonly edit?: SlideEdit;
+}
+
+export type { StageView };
+
+// The saved slideshow editor's hold on a slide (#104; docs/slideshow.md, Step 3): it reads the view
+// a keyframe would store, holds a view the author moved to (a look), and swaps the path the slide
+// follows without making a new slide, so a 360° entry keeps its WebGL context and its texture.
+export interface SlideEdit {
+  // The view a keyframe would store now. While a look holds: the look as drawn (on a 360° slide,
+  // the camera on screen, its yaw within -π..π). Else the path's own view at the time last drawn,
+  // as stored (a flat path's view before the stage's clamp, so a keyframe stored without a drag
+  // keeps what the show interpolates there on any screen). Else the default view: the whole
+  // picture of a flat slide, the item's default view of a 360° one. A new object on every call.
+  view(): StageView;
+  // Holds this view, as a drag does, from now on (a 360° slide turns its camera at once; a flat one
+  // draws it on the next frame). A view of the other kind is ignored. A flat look holds until
+  // release(), setPath(), endLook() or a frame with playing time (lookDtMs > 0); a 360° look holds
+  // and blends back as a drag's does.
+  look(view: StageView): void;
+  // Follows this path from the next frame on: its own kind's keyframes of `path` (a path of the
+  // other kind counts as none); else, on a 360° video, `own`, the item's own keyframes ([] or null:
+  // none); else the default view, which a 360° slide then returns to (in the show nothing moves it
+  // there). Ends a look. A flat video's will-change follows the rule flatSlide sets it by.
+  setPath(path: CameraPath | null, own: readonly OrientationKeyframe[] | null): void;
+  // Ends a look at once: the next frame draws the path, with no blend.
+  release(): void;
 }
 
 // ── Engine ───────────────────────────────────────────────────────────────────

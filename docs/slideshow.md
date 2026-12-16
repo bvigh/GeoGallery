@@ -1,6 +1,6 @@
 # Slideshows — design
 
-Status: designed on 2026-11-22; its questions were settled on 2026-11-30. Steps 1 (#102) and 2 (#103) are built, and "Implementation notes" at the end lists where their code differs from this plan. Steps 3 and 4 are designed and not built. It designs #55 ("Trip video"), whose issue asks what that should be: an automatic slideshow of a trip, an exported MP4, or something to edit and share. The answer here is a slideshow that plays in the browser, is kept in an album, is edited by one member and is watched by every member. An exported video file is left for later ("Later"). "Decisions" holds what was decided, and no question is left open.
+Status: designed on 2026-11-22; its questions were settled on 2026-11-30. Steps 1 (#102), 2 (#103) and 3 (#104) are built, and "Implementation notes" at the end lists where their code differs from this plan. Step 4 is designed and not built. It designs #55 ("Trip video"), whose issue asks what that should be: an automatic slideshow of a trip, an exported MP4, or something to edit and share. The answer here is a slideshow that plays in the browser, is kept in an album, is edited by one member and is watched by every member. An exported video file is left for later ("Later"). "Decisions" holds what was decided, and no question is left open.
 
 ## Goal and terms
 
@@ -224,9 +224,10 @@ CREATE INDEX slideshow_entries_media_idx ON slideshow_entries (album_id, media_i
 
 ## Step 3: Camera paths in the editor
 
-The format comes from Step 1 and the `motion` column from Step 2. This step adds the editing.
+The format comes from Step 1 and the `motion` column from Step 2. This step adds the editing. It is built (#104), and "Step 3 (#104)" under "Implementation notes" lists where the code differs from this section.
 
 - **A flat photo or video.** The stage shows the entry at the shape of the author's screen. Dragging pans, and the mouse wheel or a pinch zooms, with `ZoomableImage`'s gestures. **Set start** and **Set end** store the view as the first and last keyframe, the usual pan and zoom. **Add keyframe** stores one at the time under the playhead. A switch previews the path on a 16:9, a 4:3 or an upright 9:16 screen, since the path keeps its centre and zoom on every shape.
+  - The code differs in two points. `ZoomableImage` moves an `<img>` of its own, while the stage's picture is the player's slide, so the stage takes the drag, the wheel and the pinch itself (`StageFrame`), with the arithmetic of `src/lib/zoom.ts`. The buttons are **Set start view** and **Set end view**: they store the view at the start and the end of the entry (a photo's slide, a video's clip) and replace a keyframe already there, so a video's keyframe outside its clip can come before or after them.
 - **A 360° photo or video**, as in `EditViewModal`: look around, then Set start, Set end or Add keyframe. A 360° video entry starts on the item's own keyframes, shown read-only. **Own path for this entry** copies the ones within the clip into the entry, to change them there.
 - **The keyframe list**: each keyframe's time, a jump to it, Update to the current view, and Delete. **Clear path** returns the entry to the default motion.
 
@@ -317,9 +318,18 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
   - Reduced motion; the map's markers and line.
   - Focus in and back, Tab kept inside, the back gesture.
 - `SlideshowEditor.test.tsx`: reordering by dragging and by keys, remove, duplicate, add, sort by time, single and bulk durations, clips, the autosave delay, a 409, `dropped`, undo.
+- Camera paths in the editor (Step 3):
+  - `pathEdit.test.ts`: where a store puts its keyframe, a store within 0.05 s of a keyframe replacing it and keeping its time, the 32-keyframe cap, Update and Delete, a 360° video's keyframes copied within the clip, and the arithmetic of the flat gestures.
+  - `StageFrame.test.tsx` and `pathStage.test.ts`: the frame's size on each preview shape, the drag, the wheel, the pinch and the keys of both kinds, and Escape during a drag.
+  - `useStageSlide.test.tsx` and the "edit (the editor)" part of `slides.test.ts`: the view a keyframe stores, a look held and ended (a play, a seek, a store, a new path), and a new path on the same slide.
+  - `pathActions.test.ts`, `PathControls.test.tsx` and `CameraPathSection.test.tsx`: each action, why a store is refused and in what order, what the status line says, and where the focus goes.
+  - `useItemKeyframes.test.tsx`: a 360° video's keyframes asked for once per item and kept while the editor is open, a failure until Try again.
+  - `CameraPath.editor.test.tsx`: the real editor through each of #104's requirements. The start and end views of all four kinds are saved as exact PUT bodies; the preview's shape is never stored; a 360° video's keyframes are copied within the clip, and the item's own keyframes and view settings are never written; a 33rd keyframe is refused.
+  - `ClipEditor.test.tsx`: the Playhead slider's keys, Space and spoken value. `cameraPath.test.ts`: a pitch from one pole to the other passes the horizon.
 
 **E2E**
 - Alice makes a slideshow in the album she shares with Bob and reorders two entries.
+- She gives the photo entry on the stage a camera path: Set start view, four turns of the mouse wheel over a point of the frame, then Set end view. The saved slideshow holds exactly those two keyframes, the second zoomed in about the point under the cursor, and the entry's tile says "own camera path". Choosing the 9:16 preview changes the frame's shape and stores nothing.
 - Bob plays it from its link, and Space pauses it; he has no Edit button.
 - The slideshow is removed in a `finally`.
 
@@ -327,7 +337,7 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
 
 1. **Step 1, gallery play and the player** (#102, M). No backend change. Built.
 2. **Step 2, saved slideshows** (#103, L): the migration, the routes, the Albums and Trips pages, and the editor without camera paths. It needs #98's tiles for the strip and the item picker: without them, the strip would load originals. Built.
-3. **Step 3, camera paths in the editor** (#104, M).
+3. **Step 3, camera paths in the editor** (#104, M). Built.
 4. **Step 4, music** (#105, M).
 
 ## Known effects and risks
@@ -337,7 +347,7 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
 - A 360° video seeks slowly: an 8K HEVC clip that starts mid-file can take a second or two. Preloading hides that only when the slide before it lasts long enough.
 - A phone may not manage two 8K decoders at once, the playing video and the next one being sought. The player therefore only seeks the next video and never plays it ahead of time.
 - The map's line joins entries in show order, so two members' photos taken at the same time in different places draw jumps. The `trail` setting turns the line off.
-- An autosave sends the whole slideshow: about 20 KB for 100 entries without paths, and up to about 2 MB at the caps (1,000 entries of 32 keyframes each).
+- An autosave sends the whole slideshow: about 20 KB for 100 entries without paths, and up to about 3.4 MB at the caps (1,000 entries of 32 keyframes each).
 
 ## Issues
 
@@ -345,12 +355,12 @@ Tests are required by `CLAUDE.md`. SQL behaviour runs against `testdb`, not mock
 
 - #102: Step 1, play a trip or album gallery as a slideshow. Built.
 - #103: Step 2, saved slideshows in albums, with an editor. Built.
-- #104: Step 3, pan and zoom keyframes in the editor.
+- #104: Step 3, pan and zoom keyframes in the editor. Built.
 - #105: Step 4, background music.
 
 ## Implementation notes
 
-Where the code of Steps 1 and 2 differs from or adds to the plan above. `CLAUDE.md` documents the current behaviour.
+Where the code of Steps 1, 2 and 3 differs from or adds to the plan above. `CLAUDE.md` documents the current behaviour.
 
 ### Step 1 (#102)
 
@@ -479,9 +489,9 @@ Vitest runs the show on stubbed media and the E2E spec in desktop Chromium. Thes
 - The Add items dialog places items where their capture time fits by default when the show is in time order, else after the selection; the first choice reads "At the end" when nothing is selected. It also has Pick all and Clear picks, keeps picks a filter hides, shows 200 tiles at a time with Show more, and adds the picked items in capture order.
 - The Settings section repeats the Name field of the header; both rename with the same undo step. The sound choice reads "The slideshow's default (with sound)" or "(muted)".
 - Layout: on a phone held upright one scrolling column, the stage at 38vh (at least 192 px) with the clip editor under it, then the panel; held sideways (`short:`) the same, with the stage at 70vh; from `sm` the stage beside a 320 px panel. The toolbar and the strip stay at the bottom, and on a phone the save status has a row of its own under the header.
-- The stage shows a 360° entry as the player does, through the same slide code (`useSphereSlide` on `createSlide`): a sphere at the item's default view or at the start of the entry's own path, without the automatic turn (the slide is made as for reduced motion). A 360° photo's texture is its 2048 px preview, else the original. A 360° video's element is the stage's own, kept out of the document like the player's, and is the sphere's texture; its view follows the entry's path, else the item's keyframes, at its `currentTime`. The author can drag to look around; nothing of it is stored (editing keyframes is Step 3, #104).
-- A dragged view holds while the video is paused, until it plays or is sought. A seek while paused puts the view on the path at the new time at once, so the paused stage shows what the show plays there. That holds after a tap paused the video too: the sphere counts every press as a look, and no look time passes while paused, so the hold a tap started would otherwise never run out. While the video plays, a seek leaves a hold to run out, as in the show.
-- The sphere is kept while what it reads (the item's id, type and default view, the entry's path) stays the same, compared by value. A renewed tile copies the item in the doc and its undo steps, and making the sphere again there would make a new WebGL context and lose the view the author dragged to.
+- The stage shows a 360° entry as the player does, through the same slide code (`createSlide`): a sphere at the item's default view or at the start of the entry's own path, without the automatic turn (the slide is made as for reduced motion). A 360° photo's texture is its 2048 px preview, else the original. A 360° video's element is the stage's own, kept out of the document like the player's, and is the sphere's texture; its view follows the entry's path, else the item's keyframes, at its `currentTime`. The author can drag to look around, and a drag stores nothing. Step 3 draws every kind of entry through the slide (`useStageSlide`, which replaced Step 2's `useSphereSlide`), and its camera path buttons store the view on the stage ("Step 3 (#104)" below).
+- A dragged view holds while the video is paused, until it plays or is sought. A seek while paused puts the view on the path at the new time at once, so the paused stage shows what the show plays there. That holds after a press on the sphere too: the sphere counts every press as a look, and no look time passes while paused, so the hold a press started would otherwise never run out. In Step 2 a tap also played and paused the video; Step 3 took that off the stage. While the video plays, a seek leaves a hold to run out, as in the show.
+- The sphere is kept while what it reads (the item's id, type and default view) stays the same, compared by value. In Step 2 the entry's path was among them; since Step 3 a new path goes to the same slide (`SlideEdit.setPath`). A renewed tile copies the item in the doc and its undo steps, and making the sphere again there would make a new WebGL context and lose the view the author dragged to.
 - Without WebGL, or once the context is lost, the stage shows `WebGLNotice`; a 360° video's clip editor still works then. Only one context exists, and it is given up while the player is open over the editor.
 - In a phone's scrolling column, held either way, a vertical swipe on the sphere scrolls the column, and a drag that starts sideways turns the view. OrbitControls puts `touch-action: none` on its canvas inline, and held sideways the 70vh stage is taller than what the column shows, so nothing under it could be reached by touch; `SPHERE_STAGE` sets `pan-y !important` on the canvas instead. From `sm` on the canvas keeps every touch.
 - A tile's length never breaks over two lines ("19.7 s"): the marks beside it (360°, a clip, an own path) move up a row on a narrow tile.
@@ -495,3 +505,77 @@ Vitest runs the editor in jsdom, and the E2E spec makes, reorders and plays a sl
 - A slideshow opened from a link or the list whose first entry is a video with sound, in Safari: the player mounts after `GET /api/slideshows/{id}` answers, not inside the click, so the video elements are not `load()`-ed in a gesture and the show may start paused on its Play button. Later clicks bless them.
 - The editor's 360° stage in Safari and Firefox: the first frame of a 360° video kept out of the document with `preload` auto, and the frames shown while a paused 360° video is scrubbed.
 - On a phone, `touch-action: pan-y` on the sphere: a vertical swipe scrolls the column, a drag that starts sideways turns the view and can then tilt it, and a two-finger pinch still zooms the sphere.
+
+### Step 3 (#104)
+
+**The stage**
+- Every entry is drawn by the player's own slide now, a flat one as well as a 360° one (`useStageSlide`, which replaced `useSphereSlide`, on `createSlide`). A flat photo's `<img>` and a video's `<video>` are made outside React, as the player makes them, and loaded in the player's request mode. The slide is made as for reduced motion, so nothing moves on the stage by itself: the automatic zoom and turn are the show's. It is drawn on every animation frame, paused or not, for a photo as for a 360° entry. No photo gets `will-change` on the stage either.
+- The slide has an edit API that the player never calls (`SlideEdit` in `contracts.ts`, every slide's `edit`). `view()` reads the view a keyframe would store, `look()` holds a view as a drag does, `setPath()` gives the same slide another path, so a 360° entry keeps its WebGL context, and `release()` ends a look. Without a look, `view()` gives the path's view as stored, not as the stage's clamp draws it, so a store without a drag keeps the path's numbers exactly.
+- **Gestures and keys never change the slideshow.** A drag, the wheel, a pinch or a key only moves the view on the stage, as a look. Only the camera path's buttons store a view. A look ends when the video plays (a 360° view blends back over a second, a flat one goes back at once), on a seek while the clock stands still, on a Go to, and on a new path (a store's, an undo's).
+- **The preview's shape.** The design's switch is four radio buttons under the stage ("Preview on"): "Your screen", the default, then 16:9, 4:3 and 9:16. "Your screen" is the author's screen as it is held now (`screenAspect`). Browsers report the screen's size turned with it, except Safari on an iPhone, so where the orientation API says otherwise the two sides swap. A screen of no size gives way to the window's size, and that to 16:9.
+- The frame is the largest rectangle of the shape that fits the picture's box. It is sized before the slide's first frame and again whenever the box or the window changes size. The box is grey and the frame has a light edge, so the shape shows also where a picture's own black bars meet it. The shape is the editor's state: kept across entries and while the player is open, never stored, and each editor starts on "Your screen".
+- **No tap-to-play.** A tap or a click on the stage plays nothing. A video plays only by Space, the clip editor's buttons and its timeline. In Step 2 a tap played and paused a 360° video.
+- A flat video takes no gestures or keys while it plays, since its next frame would put it back on its path; the hint then says "Pause the video to frame it." A 360° video keeps its drag and the frame's keys while it plays, and the view goes back to the path as in the show.
+- A 360° video without a path of its own is drawn once its keyframes are in or have failed (then in its default view), so it never shows the default view first and jumps. Once drawn, it stays drawn.
+- The editor reads the item's own keyframes, not the stage (`useItemKeyframes`): one request per item, kept while the editor is open, also for an entry with a path of its own. A failed request is said in the panel with Try again. In Step 2 the stage played the default view without saying so.
+- A video the browser cannot decode shows `VideoDecodeNotice` rather than "Loading…".
+
+**Keys and the playhead**
+- The frame is a tab stop: a group named after the item, with the role description "camera view" and the row's hint as its description. On a flat entry the arrows pan by a tenth of the frame (with Shift, by half), and + and − zoom by a quarter, up to 16. On a 360° entry the arrows turn by 5° (with Shift, 20°), and + and − narrow and widen the field of view by a tenth. A key with Ctrl, Cmd or Alt is the editor's.
+- A flat frame of no size (a window too short to give the box any height) leaves its keys to the page: a flat view needs a size, and a key would drop the framing without a sign of it.
+- Escape during a flat drag or pinch that has moved puts back the view from before it, and the editor stays open.
+- Space on a photo's frame does nothing, and the browser does not scroll the column under it either. On a video's frame Space plays and pauses the video, as it does everywhere but in the strip and on a control.
+- A photo's playhead is a slider under the stage ("Playhead", said as "2.5 s of 5 s"). The stage draws the photo's path at the playhead and never plays it. The slider's steps are about a tenth of a second, a whole number of them, so its far end is always the photo's end. With steps of a tenth of a second, the slider of a photo of 2.37 s would stop at 2.3 s, and the keyframe at the end could not be replaced from it.
+- A video's playhead is a slider of the clip editor's own, before the clip's handles; until #104 it was hidden from screen readers. The arrows move it by a tenth, onto a tenth as a handle lands (with Shift, by a second), Home and End take it to the ends of the clip, and Space plays and pauses, once for a held key. While the video plays, an arrow steps from where it is at the press, not from the last `timeupdate`.
+- The slider's spoken value (`aria-valuenow`, `aria-valuetext`) holds while the video plays. A playing video's time changes about four times a second, and a screen reader reads out every change of the focused slider over the video's sound. It changes on the clip editor's own seeks (the slider's keys, the timeline, a handle), and says where the video is when the slider takes the focus.
+- The timeline follows the pointer now: a press seeks there, and the video follows the pointer until it lets go.
+- The clip editor is a group named "Clip", so its Set start and Set end are told from the camera path's Set start view and Set end view.
+
+**Storing**
+- Set start view and Set end view store at the start and the end of the entry: 0 and 1 on a photo, a video's clip (its start, else 0; its end, else the video's length). Set end view waits until that end is known. The middle button reads "Add keyframe", or "Replace keyframe" while the playhead is on a keyframe. While a video plays, its name and the refusals under the row hold what they said when it started: the playhead moves about four times a second, and a name that flipped as it passed a keyframe would be read out again on the focused button. A press still stores where the video is, and says why when that refuses it.
+- A store within 0.05 s of a keyframe (`KEYFRAME_TOLERANCE_S`, in seconds of the slide, so a share of a photo's time) replaces that keyframe's view and keeps its time. A keyframe stored again and again then never creeps along. Any other store puts a keyframe in at its time. A path of 32 keyframes refuses a store that would add one.
+- A store moves the playhead to the keyframe's time and pauses a video there, so the stage shows the view as stored. A store, an Update, a Delete, Clear path and the copy are one undo step each, never merged with the next.
+- **The first store on a 360° video without a path of its own** starts from the video's keyframes within the clip (`basePath`), so it changes the motion only where the author stored. Where the video has keyframes before the clip's start, the copy adds the view they give at the start, and likewise at the end once the end is known, unless a copied keyframe lies within 0.05 s of it. The status line says so: "Keyframe added at 0:02.0. The path starts from the video's keyframes: 4 keyframes.", and the same of a store that replaced one of them. When the clip holds more of them than a path does, the path starts with the new keyframe alone, and the line says that. When they make a full path of exactly 32, a store that would add one is refused with a sentence of its own: "The video's keyframes within the clip make a full path of 32. Press Own path for this entry, then update or delete one." The entry has no keyframe of its own to update or delete until the copy gives it some.
+- Update gives a keyframe the view on the stage and keeps its time. Go to and Update bring the stage into sight, since in a phone's column the list is below it. Delete leaves the playhead where it is; with no keyframe left, the entry plays the default motion again. Own path for this entry copies the video's keyframes within the clip, as the first store does, and goes to the clip's start.
+- A video keyframe outside the clip stays when the clip changes, and the list marks it "outside the clip": the show never reaches it. The read-only list of the video's keyframes marks them the same way, to show what a copy leaves out. The row's buttons say it in their names too ("Go to keyframe 1 of 3, at 0:01.0, outside the clip"), since a screen reader going from button to button never reads the mark.
+- **A press refused at the press.** A store reads the playhead and the view when it is pressed, not when its button was rendered, since a video plays on between renders. A button its render refused is `aria-disabled`, with why on the line under the row, and does nothing. A press that the stage refuses (a picture lost since the render, a full path's Replace pressed after the video played off that keyframe) stores nothing, and the status line says why.
+- **A picture that cannot be loaded** refuses the stores with its own sentence, "Could not load this picture.", not "The picture is still loading." That is a photo that did not load, a video that never loaded a frame and that the browser refused, and an entry whose URLs could not be had. Go to and Update in the Keyframes section say the same.
+- The refusals come in one order: no 360° view or a picture that cannot be loaded, then the video's keyframes loading or failed, then the picture still loading, then the video's end not known (Set end view alone), then a full path.
+- A keyframe keeps the view's numbers unrounded; a 360° one's yaw is brought within −π to π. The editor holds a path to the server's rules before it stores it (`pathProblem`, in `setMotion`), so a save never sends one the server refuses.
+
+**The Keyframes section and the status line**
+- The panel's Keyframes section is the active entry's, whatever is selected, with "Entry 3, on the stage." when the selection is not exactly that entry. Its sentence says what the entry plays: its path's keyframes, or without one what the show plays (the automatic zoom or turn, the video's keyframes, the item's default view). While a store would start a path from nothing, a line under it says how to make one.
+- Each keyframe's row has its time, Go to, Update and Delete. A video's time reads as the clip editor writes it ("0:02.5"), a photo's as seconds of its slide ("2.5 s"), and two neighbours that would read alike both get hundredths. The buttons are named by position and time ("Go to keyframe 2 of 3, at 0:02.5"), so no two share a name.
+- The focus never falls to `<body>`. After Delete it goes to the next row's Delete (after the last row, the row before; after the only one, the heading), after Clear path to the heading, and after Own path for this entry to the first row's Go to. Any other change that takes the focused control away (an undo, a redo, another entry) sends it to the heading.
+- Undo and redo say a camera path change of the entry on the stage, with the path it leaves ("Undone: a camera path change. This entry's path: 3 keyframes."), by the header's buttons and by the keys. When the step shows another entry, nothing is said of a path, and other steps stay silent.
+- The same sentence twice in a row is read again: the second gets a no-break space, so the status line's text changes.
+- The settings' Automatic motion now says it applies "where an entry has no camera path of its own". A tile in the strip says "own camera path" only for a path of the entry's own kind.
+
+**Layout and focus**
+- Under the picture are a photo's playhead or a video's clip editor, then the camera path's row: the hint, the three store buttons and the preview's shape. Every control there and in the Keyframes section is 44 px on touch, the labels of the preview's shapes both ways.
+- From `sm` on, the picture's box keeps at least 12rem (`MEDIA_BOX`'s `min-h-48`), and the Preview column scrolls (`PREVIEW_COLUMN`) when the box and the controls under it do not fit. A phone's column, held either way, scrolls as a whole, as before.
+- On a phone, a swipe that starts on a flat frame pans the picture and never scrolls the column (`touch-none`): the frame takes every touch, as a drag and a pinch need. The grey around the frame and the controls still scroll it. A 360° frame keeps Step 2's rule: a vertical swipe scrolls, a sideways drag turns.
+- When an undo, a redo or a save shows another entry, or a box gives way to the picture, a focus that was on the stage goes to the new stage's frame, else to the box's Try again, else to the box itself. A focus elsewhere is never moved.
+
+**URLs**
+- Each entry shown asks for its item's URLs unless the cache has them from the last ten minutes. It keeps the URLs it was shown with until another entry is shown or the player covers the stage. So another entry of the same item (a duplicate) and the entry on show when the player closes are shown anew, on URLs at most ten minutes old.
+- An earlier request that answers after a later one never replaces the later one's URLs in the cache.
+- A request's answer belongs to the showing of the entry that made it. An entry that comes back before the next entry's URLs have come is shown anew too, on the cache's URLs if they are at most ten minutes old and else on new ones, never on those of its last showing. An entry drawn on the cache's URLs keeps them when its own request answers later, or fails.
+- The picture's Try again asks the server for new URLs: those it could not be loaded from may have run out.
+
+**The format and the save**
+- Pitch now interpolates linearly (`lerpPitch` in `cameraPath.ts`), in the player, `Video360` and the stage alike. Along the shorter arc, which yaw still takes, a path from one pole to the other went the long way round, through the back of the sphere. Elsewhere the two agree, and the arc's own arithmetic is kept there, so stored keyframes play as before.
+- An autosave at the caps (1,000 entries of 32 keyframes each) is about 3.4 MB: 3.25 MB with flat keyframes and 3.41 MB with 360° ones, within the 4 MiB limit. The plan said about 2 MB.
+- The editor never writes an item's own keyframes or view settings (`api.replaceKeyframes`, `api.updateViewSettings`): an entry's path belongs to the slideshow.
+
+**Left as they are**
+- Escape during a 360° drag closes the editor, as it did before #104. The drag is the sphere's own (OrbitControls), and only a flat drag's Escape puts the view back.
+- A video kept on the stage keeps its URL past its 15 minutes, as Step 2 decided, so a seek past what the browser has loaded may then fail. Showing another entry and coming back shows it on URLs at most ten minutes old.
+
+**Not yet tried on real devices**
+
+Vitest runs the editor in jsdom, with the frame's size stubbed, and the E2E spec stores a photo's start and end views in desktop Chromium, zooming with the mouse wheel. These were not tried:
+- A pinch on a phone: on a flat frame, and on the sphere in the scrolling column.
+- Safari on an iPhone and a Mac: the gestures, the frame's keys, and "Your screen" with the phone held each way.
+- A trackpad's pinch, which browsers send as a wheel with Ctrl held, and which zooms faster than a mouse's wheel.
+- A phone held sideways (`short:`). The 70vh box alone is taller than what the column shows between the header and the toolbar and strip, so the frame and the row of store buttons are never in sight together, as Step 2 accepted for the clip editor. The author frames the picture, then scrolls to the row; a store moves the playhead to its keyframe, which leaves the stored view on the frame.

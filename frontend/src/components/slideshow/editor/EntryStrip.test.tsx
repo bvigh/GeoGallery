@@ -113,6 +113,23 @@ describe("EntryStrip", () => {
     expect(unknown.querySelector("[data-length]")).toHaveTextContent(/^$/);
   });
 
+  it("marks an entry's own camera path only when its kind of item takes it", () => {
+    const flat = [
+      { t: 0, x: 0.5, y: 0.5, zoom: 1 },
+      { t: 1, x: 0.4, y: 0.4, zoom: 2 },
+    ];
+    const show = makeShow([
+      makeSavedEntry(makeItem("p1"), { motion: flat }),
+      makeSavedEntry(makeItem("s1", { type: "photo_360" }), { motion: [{ t: 0, yaw: 0, pitch: 0, fov: 75 }] }),
+      // A flat path on a 360° photo is never played and never sent: no mark.
+      makeSavedEntry(makeItem("s2", { type: "photo_360" }), { motion: flat }),
+      makeSavedEntry(makeItem("p2")),
+    ]);
+    renderStrip(show);
+    const marked = screen.getAllByRole("option").map((o) => o.querySelector('[title="Own camera path"]') !== null);
+    expect(marked).toEqual([true, true, false, false]);
+  });
+
   it("renders only the tiles near the viewport of a thousand entries", () => {
     renderStrip(photoShow(1000));
     const indexes = rendered();

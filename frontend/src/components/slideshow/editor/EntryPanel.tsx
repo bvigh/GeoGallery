@@ -12,9 +12,11 @@ import {
   type EditorAction,
   type EditorEntry,
 } from "@/lib/slideshowEdit";
-import type { SlideshowSettings } from "@/types";
+import type { CameraPath, SlideshowSettings } from "@/types";
+import { CameraPathSection } from "./CameraPathSection";
 import { CommitField } from "./CommitField";
 import { NOTHING_SELECTED } from "./editorText";
+import type { ItemKeyframes, PathStage } from "./pathStage";
 
 // The time a photo may stay, as the duration fields say it.
 const DURATION_RANGE = `${MIN_PHOTO_S} to ${MAX_PHOTO_S} seconds`;
@@ -31,29 +33,70 @@ interface EntryPanelProps {
   settings: SlideshowSettings;
   dispatch: Dispatch<EditorAction>;
   timeZone: string;
+  // The entry on the stage, whose camera path the Keyframes section shows whatever is selected,
+  // and its place in the show, from 1.
+  active: EditorEntry | null;
+  activePosition: number;
+  // The active entry's stage, null while it has none.
+  pathStage: PathStage | null;
+  // The active entry's item's own keyframes (useItemKeyframes).
+  itemKeyframes: ItemKeyframes;
+  announce: (text: string) => void;
 }
 
 // The selected entries' own settings (docs/slideshow.md, Step 2): a photo's time on screen, a
 // video's sound. With several selected, each field sets every entry of its kind among them. A
-// video's clip is set under the video on the stage.
-export function EntryPanel({ selected, settings, dispatch, timeZone }: EntryPanelProps) {
-  if (selected.length === 0) return <p className="text-sm text-muted-foreground">{NOTHING_SELECTED}</p>;
+// video's clip is set under the video on the stage. Then the camera path of the entry on the stage
+// (#104), which the selection need not be: the section says which entry it is about when it is not
+// exactly the one selected.
+export function EntryPanel({
+  selected,
+  settings,
+  dispatch,
+  timeZone,
+  active,
+  activePosition,
+  pathStage,
+  itemKeyframes,
+  announce,
+}: EntryPanelProps) {
   const photos = selected.filter(isPhotoEntry);
   const videos = selected.filter(isVideoEntry);
   const one = selected.length === 1 ? selected[0] : null;
+  // The very array the section gives: it finds where its focus goes after an action by identity.
+  const onMotion = (key: string, motion: CameraPath | null) => dispatch({ type: "setMotion", key, motion });
   return (
-    <div className="space-y-4">
-      <h3 className="text-sm font-semibold">
-        {one
-          ? `${capitalised(itemKind(one.item.media_type))}, ${(one.item.taken_at && formatDay(one.item.taken_at, timeZone)) || "no date"}`
-          : `${formatCount(selected.length)} entries selected`}
-      </h3>
-      {photos.length > 0 && <DurationField photos={photos} several={!one} settings={settings} dispatch={dispatch} />}
-      {videos.length > 0 && <SoundField videos={videos} several={!one} settings={settings} dispatch={dispatch} />}
-      {one && isVideoEntry(one) && (
-        <p className="text-xs text-muted-foreground">Set the part of the video to play under the video.</p>
+    <>
+      {selected.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{NOTHING_SELECTED}</p>
+      ) : (
+        <div className="space-y-4">
+          <h3 className="text-sm font-semibold">
+            {one
+              ? `${capitalised(itemKind(one.item.media_type))}, ${(one.item.taken_at && formatDay(one.item.taken_at, timeZone)) || "no date"}`
+              : `${formatCount(selected.length)} entries selected`}
+          </h3>
+          {photos.length > 0 && <DurationField photos={photos} several={!one} settings={settings} dispatch={dispatch} />}
+          {videos.length > 0 && <SoundField videos={videos} several={!one} settings={settings} dispatch={dispatch} />}
+          {one && isVideoEntry(one) && (
+            <p className="text-xs text-muted-foreground">Set the part of the video to play under the video.</p>
+          )}
+        </div>
       )}
-    </div>
+      {/* Not keyed by entry: it keeps the focus across entries itself. */}
+      {active && (
+        <CameraPathSection
+          entry={active}
+          position={activePosition}
+          showsNote={!(one !== null && one.key === active.key)}
+          settings={settings}
+          stage={pathStage}
+          itemKeyframes={itemKeyframes}
+          onMotion={onMotion}
+          announce={announce}
+        />
+      )}
+    </>
   );
 }
 
@@ -217,7 +260,9 @@ export function SettingsSection({ id, name, settings, dispatch }: SettingsSectio
         />
         <span>
           Automatic motion
-          <span className="block text-xs text-muted-foreground">A slow zoom on photos, a turn on 360° photos.</span>
+          <span className="block text-xs text-muted-foreground">
+            A slow zoom on photos, a turn on 360° photos, where an entry has no camera path of its own.
+          </span>
         </span>
       </label>
       <fieldset className="space-y-1">

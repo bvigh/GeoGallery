@@ -5,7 +5,15 @@ import postcss from "postcss";
 import tailwindcss from "tailwindcss";
 import { describe, expect, it } from "vitest";
 import config from "./tailwind.config.js";
-import { SPHERE_STAGE } from "./src/components/slideshow/editor/stage";
+import {
+  FOCUS_RING,
+  FRAME_AROUND,
+  FRAME_EDGE,
+  MEDIA_BOX,
+  PREVIEW_COLUMN,
+  SPHERE_STAGE,
+  STAGE_COLUMN,
+} from "./src/components/slideshow/editor/stage";
 
 const indexCss = fileURLToPath(new URL("./src/index.css", import.meta.url));
 
@@ -105,10 +113,50 @@ describe("the slideshow editor's 360° stage on a phone", () => {
     expect(canvasRules(css)).toEqual([
       // A phone held upright: the column scrolls.
       { media: "", value: "pan-y !important" },
-      // From sm on the stage sits beside the panel, and nothing around it scrolls.
+      // From sm on the stage sits beside the panel: the column scrolls only in a short window, by a
+      // swipe beside the picture or on the controls.
       { media: "(min-width: 640px)", value: "none !important" },
       // A phone held sideways (wider than sm) stacks again, in a scrolling column; after sm, so it wins.
       { media: config.theme.extend.screens.short.raw, value: "pan-y !important" },
     ]);
+  });
+});
+
+describe("the slideshow editor's Preview column from sm on", () => {
+  // Everything inside the stylesheet's (min-width: 640px) blocks: the sm: rules.
+  const smRules = (css: string) =>
+    [...css.matchAll(/@media \(min-width: 640px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]).join("\n");
+
+  // The clip editor and the camera path's row sit under the picture's box and do not shrink: with
+  // nothing to stop it, the box gave them its height until a short window showed no picture at all.
+  it("keeps the picture's box at least 12rem tall, and scrolls the column when the controls under it do not fit", async () => {
+    const stage = await build([MEDIA_BOX, STAGE_COLUMN].join(" "));
+    expect(stage).toMatch(/\.min-h-48 \{\s*min-height: 12rem;\s*\}/);
+    // Nothing lifts the floor from sm on: the box and the column around it take what they need.
+    expect(smRules(stage)).not.toContain("min-height");
+    // But a phone held sideways, whose box is 70vh of its short screen; after sm, so it wins.
+    expect(position(stage, ".short\\:min-h-0")).toBeGreaterThan(position(stage, ".sm\\:flex-1"));
+
+    const column = await build(PREVIEW_COLUMN);
+    expect(smRules(column)).toMatch(/\.sm\\:overflow-y-auto \{\s*overflow-y: auto;/);
+    // A phone's column, held either way, scrolls as a whole, the Preview inside it.
+    expect(position(column, ".short\\:overflow-visible")).toBeGreaterThan(position(column, ".sm\\:overflow-y-auto"));
+  });
+});
+
+describe("the slideshow editor's stage frame", () => {
+  // Tailwind drops a class it cannot read without a word, and the preview's shape would then not
+  // show: the grey around the frame, the line along its edge and its focus ring.
+  it("makes the grey box, the frame's edge and its focus ring", async () => {
+    const css = await build([FRAME_AROUND, FRAME_EDGE, FOCUS_RING].join(" "));
+    expect(css).toMatch(/\.bg-neutral-800 \{[^}]*background-color: rgb\(38 38 38 /);
+    expect(css).toMatch(/\.ring-1 \{[^}]*--tw-ring-shadow: var\(--tw-ring-inset\) 0 0 0 calc\(1px \+ var\(--tw-ring-offset-width\)\)/);
+    expect(css).toMatch(/\.ring-white\\\/40 \{\s*--tw-ring-color: rgb\(255 255 255 \/ 0\.4\);/);
+    // White inside black, laid over the frame, letting the pointer through to it.
+    expect(css).toMatch(/--tw-shadow: inset 0 0 0 2px #fff,inset 0 0 0 4px #000;/);
+    for (const selector of [".pointer-events-none", ".absolute", ".inset-0", ".z-10"]) position(css, selector);
+    // Hidden until the frame before it (the peer) has the keyboard's focus.
+    expect(css).toMatch(/\.opacity-0 \{\s*opacity: 0;/);
+    expect(css).toMatch(/\.peer:focus-visible ~ \.peer-focus-visible\\:opacity-100 \{\s*opacity: 1;/);
   });
 });

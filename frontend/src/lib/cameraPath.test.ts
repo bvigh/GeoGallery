@@ -14,6 +14,7 @@ import {
   flatPathOf,
   flatTransform,
   flatViewAt,
+  flatViewOf,
   interpolateKeyframes,
   lerpAngle,
   pathWeight,
@@ -73,7 +74,7 @@ describe("sphereViewAt", () => {
     expectAngles(sphereViewAt(SPHERE_OF_THREE, 10), { yaw: 1, pitch: 0.4, fov: 60 });
   });
 
-  it("takes yaw and pitch along the shorter arc, across ±π", () => {
+  it("takes yaw along the shorter arc, across ±π", () => {
     const path: SphereKeyframe[] = [
       { t: 0, yaw: 3, pitch: 0, fov: 75 },
       { t: 4, yaw: -3, pitch: 0, fov: 75 },
@@ -528,6 +529,70 @@ describe("interpolateKeyframes", () => {
   });
 });
 
+describe("the pitch between two keyframes", () => {
+  const POLE = Math.PI / 2;
+  // The same two views as a 360° camera path and as a 360° video's stored keyframes.
+  const both = (from: SphereAngles, to: SphereAngles) => ({
+    path: [{ t: 0, ...from }, { t: 2, ...to }] as SphereKeyframe[],
+    stored: [{ time: 0, ...from }, { time: 2, ...to }] as OrientationKeyframe[],
+  });
+
+  it.each([
+    { name: "the lower pole to the upper one", from: -POLE, to: POLE },
+    { name: "the upper pole to the lower one", from: POLE, to: -POLE },
+  ])("passes the horizon half way from $name, along the straight line", ({ from, to }) => {
+    const { path, stored } = both({ yaw: 0.3, pitch: from, fov: 60 }, { yaw: 0.3, pitch: to, fov: 90 });
+    for (const view of [sphereViewAt(path, 1), interpolateKeyframes(stored, 1)]) {
+      // The shorter arc of exactly π would go the long way round, to ±π: behind the viewer.
+      expectAngles(view, { yaw: 0.3, pitch: 0, fov: 75 });
+    }
+    for (let i = 0; i <= 40; i++) {
+      const t = i * 0.05;
+      const want = from + (to - from) * (t / 2);
+      for (const view of [sphereViewAt(path, t), interpolateKeyframes(stored, t)]) {
+        expect(view!.pitch).toBeCloseTo(want, 12);
+        expect(Math.abs(view!.pitch)).toBeLessThanOrEqual(POLE + 1e-12);
+      }
+    }
+  });
+
+  it("passes the horizon from just short of one pole to just short of the other", () => {
+    const near = POLE - 1e-6;
+    const { path, stored } = both({ yaw: 0, pitch: -near, fov: 75 }, { yaw: 0, pitch: near, fov: 75 });
+    expect(sphereViewAt(path, 1)!.pitch).toBeCloseTo(0, 12);
+    expect(interpolateKeyframes(stored, 1)!.pitch).toBeCloseTo(0, 12);
+  });
+
+  it("still turns the yaw the shorter way while the pitch goes from pole to pole", () => {
+    const { path, stored } = both({ yaw: 3, pitch: -POLE, fov: 75 }, { yaw: -3, pitch: POLE, fov: 75 });
+    expectAngles(sphereViewAt(path, 1), { yaw: Math.PI, pitch: 0, fov: 75 });
+    expectAngles(interpolateKeyframes(stored, 1), { yaw: Math.PI, pitch: 0, fov: 75 });
+  });
+
+  it("is the straight line between any two pitches, to the shorter arc's own bits where the arc is that line", () => {
+    let alike = 0;
+    for (let i = 0; i <= 16; i++) {
+      for (let j = 0; j <= 16; j++) {
+        const a = -POLE + (i * Math.PI) / 16;
+        const b = -POLE + (j * Math.PI) / 16;
+        const { path } = both({ yaw: 0, pitch: a, fov: 75 }, { yaw: 0, pitch: b, fov: 75 });
+        for (let k = 0; k <= 20; k++) {
+          const alpha = k / 20;
+          const pitch = sphereViewAt(path, 2 * alpha)!.pitch;
+          expect(pitch).toBeCloseTo(a + (b - a) * alpha, 12);
+          // Stored keyframes were made against the player's numbers: less than π apart, they stay.
+          // At alpha 1 the path holds its last keyframe, which a + delta need not round to.
+          if (Math.abs(b - a) < Math.PI && k < 20) {
+            expect(pitch).toBe(playerLerpAngle(a, b, alpha));
+            alike++;
+          }
+        }
+      }
+    }
+    expect(alike).toBeGreaterThan(5000);
+  });
+});
+
 describe("lerpAngle", () => {
   it("is a at t 0", () => {
     expect(lerpAngle(3, -3, 0)).toBe(3);
@@ -705,6 +770,135 @@ describe.each([
     expect(state.scale).toBe(1);
     expect(state.x).toBeCloseTo(0, 9);
     expect(state.y).toBeCloseTo(0, 9);
+  });
+});
+
+describe("flatViewOf", () => {
+  const STILL = { x: 0.5, y: 0.5, zoom: 1 };
+
+  it.each([
+    // Fitted to the width: 400 × 100, letterboxed above and below until the zoom passes 8.
+    { name: "a wide picture in a tall viewport", natural: { width: 4000, height: 1000 }, viewport: { width: 400, height: 800 }, letterboxed: true },
+    { name: "a tall picture in a wide viewport", natural: { width: 1000, height: 4000 }, viewport: { width: 800, height: 400 }, letterboxed: true },
+    { name: "a picture of the viewport's own shape", natural: { width: 1600, height: 900 }, viewport: { width: 800, height: 450 }, letterboxed: false },
+    { name: "a picture whose size is not known yet", natural: null, viewport: { width: 640, height: 480 }, letterboxed: false },
+  ])("reads back the view of every transform flatTransform makes for $name", ({ natural, viewport, letterboxed }) => {
+    const content = fitRect(natural, viewport);
+    const axes = [
+      { axis: "x", size: content.width, start: content.x, screen: viewport.width },
+      { axis: "y", size: content.height, start: content.y, screen: viewport.height },
+    ] as const;
+    const seen = { kept: 0, centred: 0, pulled: 0 };
+    for (const zoom of [1.01, 1.5, 2, 4, 8, 16]) {
+      for (const x of [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]) {
+        for (const y of [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]) {
+          const view: FlatView = { x, y, zoom };
+          const state = flatTransform(view, natural, viewport);
+          const back = flatViewOf(state, natural, viewport);
+          expect(back.zoom).toBe(zoom);
+          // Shown again, it is the very transform it was read from.
+          const again = flatTransform(back, natural, viewport);
+          expect(again.scale).toBe(state.scale);
+          expect(again.x).toBeCloseTo(state.x, 6);
+          expect(again.y).toBeCloseTo(state.y, 6);
+          for (const { axis, size, start, screen } of axes) {
+            const asked = view[axis];
+            const unclamped = screen / 2 - (start + asked * size) * zoom;
+            if (size * zoom <= screen) {
+              // flatTransform centres the axis: whatever was asked, it is the middle.
+              expect(back[axis]).toBeCloseTo(0.5, 9);
+              seen.centred++;
+            } else if (Math.abs(unclamped - state[axis]) < 1e-9) {
+              // The clamp left it as asked.
+              expect(back[axis]).toBeCloseTo(asked, 9);
+              seen.kept++;
+            } else {
+              // Pulled in from the edge: towards the middle, never past it.
+              expect(back[axis]).toBeGreaterThanOrEqual(Math.min(asked, 0.5) - 1e-9);
+              expect(back[axis]).toBeLessThanOrEqual(Math.max(asked, 0.5) + 1e-9);
+              expect(back[axis]).not.toBeCloseTo(asked, 6);
+              seen.pulled++;
+            }
+          }
+        }
+      }
+    }
+    // Each case was met, so none of the checks above is vacuous.
+    expect(seen.kept).toBeGreaterThan(100);
+    expect(seen.pulled).toBeGreaterThan(50);
+    if (letterboxed) expect(seen.centred).toBeGreaterThan(50);
+    else expect(seen.centred).toBe(0);
+  });
+
+  it("reads an axis that flatTransform centres as the middle, wherever its centre was asked to be", () => {
+    // A wide picture at zoom 2 in a tall viewport is 200 px tall on an 800 px screen.
+    const natural = { width: 4000, height: 1000 };
+    const viewport = { width: 400, height: 800 };
+    for (const y of [0, 0.3, 1]) {
+      const back = flatViewOf(flatTransform({ x: 0.7, y, zoom: 2 }, natural, viewport), natural, viewport);
+      expect(back.x).toBeCloseTo(0.7, 9);
+      expect(back.y).toBeCloseTo(0.5, 9);
+    }
+  });
+
+  it("reads a scale of 1.001 or less as the still view, the float noise of a pinch back to 1", () => {
+    const viewport = { width: 800, height: 600 };
+    for (const scale of [1, 1.0005, 1.001, 0.999, 0.5, 0, -2]) {
+      expect(flatViewOf({ scale, x: -120, y: 35 }, null, viewport)).toEqual(STILL);
+    }
+    const zoomed = flatViewOf({ scale: 1.0011, x: 0, y: 0 }, null, viewport);
+    expect(zoomed.zoom).toBe(1.0011);
+    expect(zoomed.x).not.toBe(0.5);
+  });
+
+  it("keeps the zoom within 1 to 16 and the centre within the picture", () => {
+    const viewport = { width: 800, height: 600 };
+    expect(flatViewOf({ scale: 20, x: -7600, y: -5700 }, null, viewport)).toEqual({ x: 0.5, y: 0.5, zoom: 16 });
+    // Panned past the picture's edges, which no clamped transform is: the nearest edge.
+    expect(flatViewOf({ scale: 2, x: 1000, y: 900 }, null, viewport)).toEqual({ x: 0, y: 0, zoom: 2 });
+    expect(flatViewOf({ scale: 2, x: -2000, y: -1500 }, null, viewport)).toEqual({ x: 1, y: 1, zoom: 2 });
+  });
+
+  it("gives the still view for a viewport of no size, and reads a picture of no size as unknown", () => {
+    const state = { scale: 2, x: -200, y: -150 };
+    for (const viewport of [{ width: 0, height: 0 }, { width: 0, height: 480 }, { width: 640, height: 0 }, { width: -640, height: 480 }]) {
+      expect(flatViewOf(state, { width: 1600, height: 900 }, viewport)).toEqual(STILL);
+      expect(flatViewOf(state, null, viewport)).toEqual(STILL);
+    }
+    const viewport = { width: 400, height: 300 };
+    expect(flatViewOf(state, null, viewport)).toEqual({ x: 0.5, y: 0.5, zoom: 2 });
+    expect(flatViewOf(state, { width: 0, height: 0 }, viewport)).toEqual(flatViewOf(state, null, viewport));
+  });
+
+  it("gives the still view for any number that is not finite", () => {
+    const state = { scale: 2, x: -100, y: -50 };
+    const natural = { width: 1600, height: 900 };
+    const viewport = { width: 800, height: 450 };
+    expect(flatViewOf(state, natural, viewport)).not.toEqual(STILL);
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      expect(flatViewOf({ ...state, scale: bad }, natural, viewport)).toEqual(STILL);
+      expect(flatViewOf({ ...state, x: bad }, natural, viewport)).toEqual(STILL);
+      expect(flatViewOf({ ...state, y: bad }, natural, viewport)).toEqual(STILL);
+      expect(flatViewOf(state, { ...natural, width: bad }, viewport)).toEqual(STILL);
+      expect(flatViewOf(state, { ...natural, height: bad }, viewport)).toEqual(STILL);
+      expect(flatViewOf(state, natural, { ...viewport, width: bad })).toEqual(STILL);
+      expect(flatViewOf(state, natural, { ...viewport, height: bad })).toEqual(STILL);
+    }
+  });
+
+  it("returns a new object on every call, the still view included", () => {
+    const state = { scale: 2, x: -100, y: -50 };
+    const viewport = { width: 800, height: 450 };
+    const a = flatViewOf(state, null, viewport);
+    const b = flatViewOf(state, null, viewport);
+    expect(a).toEqual(b);
+    expect(a).not.toBe(b);
+    const still = flatViewOf({ scale: 1, x: 0, y: 0 }, null, viewport);
+    expect(still).not.toBe(STILL_FLAT);
+    expect(still).not.toBe(flatViewOf({ scale: 1, x: 0, y: 0 }, null, viewport));
+    still.zoom = 3;
+    expect(STILL_FLAT.zoom).toBe(1);
+    expect(flatViewOf({ scale: 1, x: 0, y: 0 }, null, viewport)).toEqual(STILL);
   });
 });
 

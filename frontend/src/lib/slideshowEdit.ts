@@ -4,9 +4,11 @@
 // editor's panel and strip show. Pure: no DOM, no clock and no request. The editor
 // (components/slideshow/editor/) renders it, and useAutosave sends toSaveInput(doc) to the server.
 
-import { MAX_PHOTO_S, MIN_PHOTO_S } from "@/lib/slideshow";
+import { MAX_FLAT_ZOOM, MIN_FLAT_ZOOM } from "@/lib/cameraPath";
+import { MAX_PHOTO_S, MIN_PHOTO_S, isVideo, slideKind } from "@/lib/slideshow";
 import type {
   CameraPath,
+  FlatKeyframe,
   MediaItem,
   MediaTile,
   SavedSlideshow,
@@ -15,6 +17,7 @@ import type {
   SlideshowItemDetails,
   SlideshowSaveInput,
   SlideshowSettings,
+  SphereKeyframe,
 } from "@/types";
 
 export { MAX_PHOTO_S, MIN_PHOTO_S };
@@ -29,12 +32,18 @@ export const MAX_ENTRIES = 1000;
 // The shortest clip, end minus start (0 without one), compared in floating point as the server
 // compares it.
 export const MIN_CLIP_S = 0.5;
-// The latest clip start or end the server takes: a day of video.
+// The latest clip start or end the server takes, and the latest time of a video's keyframe: a
+// day of video.
 export const MAX_CLIP_S = 86_400;
 // The name's longest, in characters (code points), after trimming: an album's rule.
 export const MAX_NAME_CHARS = 200;
 // How many edits undo goes back. Older ones are forgotten.
 export const MAX_UNDO = 200;
+// The most keyframes an entry's camera path holds (#104).
+export const MAX_KEYFRAMES = 32;
+// The field of view a 360° keyframe may hold, in degrees: the 360° viewers' own range.
+export const MIN_PATH_FOV = 30;
+export const MAX_PATH_FOV = 110;
 
 // ── State ────────────────────────────────────────────────────────────────────
 
@@ -120,6 +129,11 @@ export type EditorAction =
   | { type: "setDuration"; keys: readonly string[]; value: number | null; coalesce?: string }
   // A video's clip (null and null: the whole video); one clipProblem refuses changes nothing.
   | { type: "setClip"; key: string; start: number | null; end: number | null; coalesce?: string }
+  // The entry's camera path (null: the default motion); one pathProblem refuses for the entry's
+  // item changes nothing, and so does the path it has, by value. Never coalesced: each store of
+  // the camera path controls is a step of its own. The array given is the one stored, so the
+  // caller that dispatched it can tell it by identity.
+  | { type: "setMotion"; key: string; motion: CameraPath | null }
   // The videos' sound among the keys (null: the show's).
   | { type: "setSound"; keys: readonly string[]; value: boolean | null }
   // The show's settings in the patch; a value out of bounds changes nothing.
@@ -409,6 +423,67 @@ export function earliestClipEnd(start: number): number {
 // The latest start a clip ending at `end` may have (never below 0), nudged as earliestClipEnd's.
 export function latestClipStart(end: number): number {
   return Math.max(0, nudge(end - MIN_CLIP_S, -1, (start) => end - start >= MIN_CLIP_S));
+}
+
+const FLAT_KEYS = ["t", "x", "y", "zoom"] as const;
+const SPHERE_KEYS = ["t", "yaw", "pitch", "fov"] as const;
+
+// The kind of one keyframe: a plain object with exactly the four keys of a flat or a 360°
+// keyframe, every value a finite number, as the server reads it from JSON. null for anything else.
+function keyframeKind(keyframe: unknown): "flat" | "sphere" | null {
+  if (typeof keyframe !== "object" || keyframe === null) return null;
+  const proto: unknown = Object.getPrototypeOf(keyframe);
+  if (proto !== Object.prototype && proto !== null) return null;
+  const values = keyframe as Record<string, unknown>;
+  const keys = Object.keys(values);
+  if (keys.length !== 4 || !keys.every((k) => Number.isFinite(values[k]))) return null;
+  if (FLAT_KEYS.every((k) => keys.includes(k))) return "flat";
+  if (SPHERE_KEYS.every((k) => keys.includes(k))) return "sphere";
+  return null;
+}
+
+// Why the server would refuse this camera path on an entry of this kind of item, or null when it
+// takes it (null: the default motion). The server's rules (parseCameraPath and
+// slideshowEntryFitsItem): 1 to MAX_KEYFRAMES keyframes of one kind, the kind of the item (flat
+// keyframes on a flat photo or video, 360° ones on a 360° item: the player's slideKind), times
+// from 0 to a day and strictly ascending, at most 1 on a photo (a fraction of its slide), and
+// each view within its bounds. Every bound is inclusive. They are checked in that order, which is
+// not quite the server's (it checks each view before the order of the times, and the item last):
+// a path that breaks two rules may be refused here for the other one. The paths refused are the
+// same.
+export function pathProblem(mediaType: SlideshowItemDetails["media_type"], motion: CameraPath | null): string | null {
+  if (motion === null) return null;
+  if (!Array.isArray(motion) || motion.length === 0) return "A camera path has at least one keyframe.";
+  if (motion.length > MAX_KEYFRAMES) return `A camera path holds at most ${MAX_KEYFRAMES} keyframes.`;
+  // Array.from reads a hole as undefined: every and map would skip it, and JSON sends it as null,
+  // which the server refuses.
+  const keyframes: readonly unknown[] = Array.from<unknown>(motion);
+  const kind = keyframeKind(keyframes[0]);
+  if (kind === null || !keyframes.every((k) => keyframeKind(k) === kind)) {
+    return "A camera path's keyframes are all of one kind, with four numbers each.";
+  }
+  if (kind !== slideKind(mediaType)) return "This camera path is for another kind of item.";
+  const times = (keyframes as readonly { t: number }[]).map((k) => k.t);
+  if (!times.every((t, i) => t >= 0 && t <= MAX_CLIP_S && (i === 0 || t > times[i - 1]))) {
+    return "A camera path's times run forward, from 0.";
+  }
+  if (!isVideo(mediaType) && times.some((t) => t > 1)) {
+    return "A photo's camera path runs from 0 to 1.";
+  }
+  const within = (value: number, lo: number, hi: number) => value >= lo && value <= hi;
+  const inBounds =
+    kind === "flat"
+      ? (keyframes as readonly FlatKeyframe[]).every(
+          (k) => within(k.x, 0, 1) && within(k.y, 0, 1) && within(k.zoom, MIN_FLAT_ZOOM, MAX_FLAT_ZOOM),
+        )
+      : (keyframes as readonly SphereKeyframe[]).every(
+          // A yaw may wind up to two turns either way; the pitch stops at the poles.
+          (k) =>
+            within(k.yaw, -4 * Math.PI, 4 * Math.PI) &&
+            within(k.pitch, -Math.PI / 2, Math.PI / 2) &&
+            within(k.fov, MIN_PATH_FOV, MAX_PATH_FOV),
+        );
+  return inBounds ? null : "A keyframe's view is out of bounds.";
 }
 
 // Why the server would refuse this name, or null. The name is sent trimmed.
@@ -914,6 +989,13 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
           : e,
       );
       return commit(state, next, {}, action.coalesce ?? null);
+    }
+    case "setMotion": {
+      const { motion } = action;
+      const next = mapEntries(doc, [action.key], (e) =>
+        pathProblem(e.item.media_type, motion) === null && !sameMotion(e.motion, motion) ? { ...e, motion } : e,
+      );
+      return commit(state, next);
     }
     case "setSound": {
       const next = mapEntries(doc, action.keys, (e) =>

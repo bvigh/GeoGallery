@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, SLIDESHOW_STALE, type MediaPage } from "@/api/client";
 import type { SlideshowPlayerProps } from "@/components/slideshow/SlideshowPlayer";
-import { loadVideo, settle, stubVideos } from "@/components/slideshow/slideshowTestUtils";
+import { loadVideo, settle, stubImages, stubVideos } from "@/components/slideshow/slideshowTestUtils";
 import type { SavedSlideshow, SlideshowItemDetails, SlideshowSaveInput, SlideshowSaveResult } from "@/types";
 import { UNSAVED_CONFIRM } from "./editorText";
 import {
@@ -12,8 +12,10 @@ import {
   makeShow,
   photoShow,
   restoreLayout,
+  settleHistory,
   stubStripLayout,
   VIEWER,
+  waitForSave,
 } from "./editorTestUtils";
 import { SlideshowEditor, type SlideshowEditorProps } from "./SlideshowEditor";
 import { TILE_URL_FRESH_MS } from "./strip";
@@ -25,8 +27,21 @@ vi.mock("@/api/client", async (importOriginal) => {
     ApiError: actual.ApiError,
     SLIDESHOW_STALE: actual.SLIDESHOW_STALE,
     SLIDESHOW_ITEMS_CHANGED: actual.SLIDESHOW_ITEMS_CHANGED,
-    api: { getSlideshow: vi.fn(), saveSlideshow: vi.fn(), getMediaUrls: vi.fn(), listMediaPage: vi.fn() },
+    api: {
+      getSlideshow: vi.fn(),
+      saveSlideshow: vi.fn(),
+      getMediaUrls: vi.fn(),
+      listMediaPage: vi.fn(),
+      // A 360° video's own keyframes, which the editor reads for the entry's camera path.
+      getKeyframes: vi.fn(),
+    },
   };
+});
+
+// A 360° entry's stage draws on a renderer that only records: jsdom has no WebGL.
+vi.mock("three", async (importOriginal) => {
+  const { withFakeRenderer } = await import("@/components/viewer/viewerTestUtils");
+  return withFakeRenderer(await importOriginal());
 });
 
 // The player over the editor, as a stand-in: its props, and a button that closes it on an entry.
@@ -108,25 +123,13 @@ const headerButton = (name: string) => within(screen.getByRole("banner")).getByR
 const saveStatus = () => editor().querySelector<HTMLElement>("[data-save-status]")!;
 const summary = () => editor().querySelector("[data-show-summary]")!.textContent;
 const panel = () => screen.getByRole("complementary", { name: "Entry settings" });
+// The stage's frame carries the entry's name; the picture inside it is the slide's, with an empty alt.
+const previewFrame = () =>
+  screen.getByRole("region", { name: "Preview" }).querySelector<HTMLElement>('[aria-roledescription="camera view"]');
+const previewImage = () => previewFrame()?.querySelector("img") ?? null;
 
 function press(key: string, init: Partial<KeyboardEventInit> = {}, target: Element | null = document.activeElement) {
   return fireEvent.keyDown(target ?? document.body, { key, ...init });
-}
-
-// Waits out the autosave's delay on fake timers, and the save it sends.
-async function waitForSave() {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(AUTOSAVE_DELAY_MS);
-  });
-  await settle();
-}
-
-// Lets the history entries of the views a test closed be popped: jsdom fires popstate as a task of
-// its own, which a test that goes back itself would otherwise take for its own.
-async function settleHistory() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  });
 }
 
 async function goBack() {
@@ -145,13 +148,17 @@ beforeEach(() => {
   player.props = null;
   player.closeOn = 0;
   mockApi.getMediaUrls.mockImplementation(async (id) => ({ url: `https://s3.test/media/${id}`, preview_url: `https://s3.test/preview/${id}.jpg` }));
+  mockApi.getKeyframes.mockResolvedValue([]);
+  // The stage loads its picture outside the document, as the show does, and draws it once loaded.
+  stubImages();
   stubStripLayout(400);
 });
 
 afterEach(async () => {
   vi.useRealTimers();
-  vi.restoreAllMocks();
+  // Before the stubs go: the stage pauses and empties its video as it unmounts.
   cleanup();
+  vi.restoreAllMocks();
   restoreLayout();
   await settleHistory();
 });
@@ -182,16 +189,15 @@ describe("SlideshowEditor", () => {
       mockApi.getMediaUrls.mockResolvedValueOnce({ url: "https://s3.test/media/p1", preview_url: null });
       renderEditor(photoShow(2));
       await settle();
-      const preview = within(screen.getByRole("region", { name: "Preview" })).getByRole("img");
+      const preview = previewImage();
       expect(preview).toHaveAttribute("src", "https://s3.test/media/p1");
-      expect(preview).toHaveAccessibleName("photo, May 1, 2024");
+      expect(within(screen.getByRole("region", { name: "Preview" })).getByRole("group", { name: "photo, May 1, 2024" })).toContainElement(
+        preview,
+      );
       expect(preview).not.toHaveAttribute("crossorigin");
       fireEvent.click(option(2));
       await settle();
-      expect(within(screen.getByRole("region", { name: "Preview" })).getByRole("img")).toHaveAttribute(
-        "src",
-        "https://s3.test/preview/p2.jpg",
-      );
+      expect(previewImage()).toHaveAttribute("src", "https://s3.test/preview/p2.jpg");
     });
 
     it("asks for an entry's URLs once within ten minutes", async () => {
@@ -217,12 +223,12 @@ describe("SlideshowEditor", () => {
       now += 8.5 * 60_000;
       fireEvent.click(option(1));
       await settle();
-      expect(preview().getByRole("img")).toHaveAttribute("src", "https://s3.test/preview/p1.jpg");
+      expect(previewImage()).toHaveAttribute("src", "https://s3.test/preview/p1.jpg");
       // Past ten minutes the editor renders again for a letter of the name: the picture stays.
       now += 60_000;
       fireEvent.change(screen.getByRole("textbox", { name: "Slideshow name" }), { target: { value: "Lake trip!" } });
       await settle();
-      expect(preview().getByRole("img")).toHaveAttribute("src", "https://s3.test/preview/p1.jpg");
+      expect(previewImage()).toHaveAttribute("src", "https://s3.test/preview/p1.jpg");
       expect(preview().queryByText("Loading…")).toBeNull();
       expect(mockApi.getMediaUrls.mock.calls.map(([id]) => id)).toEqual(["p1", "p2"]);
       // Shown anew, an entry whose URLs are over ten minutes old asks for new ones; p2's are not.
@@ -231,7 +237,34 @@ describe("SlideshowEditor", () => {
       fireEvent.click(option(1));
       await settle();
       expect(mockApi.getMediaUrls.mock.calls.map(([id]) => id)).toEqual(["p1", "p2", "p1"]);
-      expect(preview().getByRole("img")).toHaveAttribute("src", "https://s3.test/preview/p1.jpg");
+      expect(previewImage()).toHaveAttribute("src", "https://s3.test/preview/p1.jpg");
+    });
+
+    it("shows a copy of the entry on show anew: on the cache's URLs within ten minutes, on new ones after", async () => {
+      let now = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      // URLs that tell one answer from another, as presigned URLs signed at different times do.
+      mockApi.getMediaUrls.mockImplementation(async (id) => ({
+        url: `https://s3.test/media/${id}?at=${now}`,
+        preview_url: `https://s3.test/preview/${id}.jpg?at=${now}`,
+      }));
+      const asked = now;
+      renderEditor(photoShow(1));
+      await settle();
+      now += 60_000;
+      fireEvent.click(tool("Duplicate"));
+      await settle();
+      expect(option(2)).toHaveAttribute("aria-selected", "true");
+      expect(previewImage()).toHaveAttribute("src", `https://s3.test/preview/p1.jpg?at=${asked}`);
+      expect(mockApi.getMediaUrls).toHaveBeenCalledTimes(1);
+
+      // Ten minutes after they were asked for, the URLs would run out under the next copy's picture.
+      now += 10 * 60_000;
+      fireEvent.click(tool("Duplicate"));
+      await settle();
+      expect(option(3)).toHaveAttribute("aria-selected", "true");
+      expect(mockApi.getMediaUrls.mock.calls.map(([id]) => id)).toEqual(["p1", "p1"]);
+      expect(previewImage()).toHaveAttribute("src", `https://s3.test/preview/p1.jpg?at=${now}`);
     });
 
     it("says when an entry cannot be loaded, and tries again", async () => {
@@ -242,7 +275,7 @@ describe("SlideshowEditor", () => {
       expect(screen.getByText("Could not load this item.")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Try again" }));
       await settle();
-      expect(within(screen.getByRole("region", { name: "Preview" })).getByRole("img")).toBeInTheDocument();
+      expect(previewImage()).toBeInTheDocument();
     });
 
     it("says what to do with a slideshow without entries", () => {
@@ -372,7 +405,7 @@ describe("SlideshowEditor", () => {
       expect(field()).toHaveAttribute("aria-invalid", "true");
       // Both photos are on the default: the field's stored value reads the same for either.
       fireEvent.click(option(2));
-      expect(within(panel()).getByRole("heading")).toHaveTextContent("Photo, May 2, 2024");
+      expect(within(panel()).getByRole("heading", { level: 3 })).toHaveTextContent("Photo, May 2, 2024");
       expect(field()).toHaveValue("");
       expect(field()).not.toHaveAttribute("aria-invalid");
       expect(within(panel()).queryByText("A photo stays 0.5 to 600 seconds.")).toBeNull();
@@ -420,7 +453,7 @@ describe("SlideshowEditor", () => {
       server.gone.add("p2");
       await waitForSave();
       expect(labels()).toHaveLength(2);
-      expect(within(panel()).getByRole("heading")).toHaveTextContent("Photo, May 1, 2024");
+      expect(within(panel()).getByRole("heading", { level: 3 })).toHaveTextContent("Photo, May 1, 2024");
       const after = within(panel()).getByLabelText("Duration (seconds)");
       expect(after).toBe(field);
       expect(after).toHaveFocus();
@@ -637,6 +670,41 @@ describe("SlideshowEditor", () => {
       press("m", { code: "KeyM" });
       expect(video.muted).toBe(muted);
     });
+
+    it("plays and pauses with Space on the focused playhead, through the playhead's own handler alone", async () => {
+      const { play, pause } = stubVideos();
+      renderEditor(videoShow());
+      const video = await stageVideo();
+      loadVideo(video, { duration: 20 });
+      const playhead = within(screen.getByRole("group", { name: "Clip" })).getByRole("slider", { name: "Playhead" });
+      playhead.focus();
+      // listenVideoKeys stops a key it takes at the window, before anything on the page hears it, and
+      // cancels its keyup: a press that reaches the document, with its keyup left alone, toggled the
+      // video through the playhead alone, once.
+      const heard = vi.fn();
+      document.addEventListener("keydown", heard);
+      try {
+        // Its default prevented: Space would scroll the page.
+        expect(press(" ", { code: "Space" })).toBe(false);
+        expect(play).toHaveBeenCalledTimes(1);
+        expect(pause).not.toHaveBeenCalled();
+        expect(heard).toHaveBeenCalledTimes(1);
+        expect(fireEvent.keyUp(playhead, { key: " ", code: "Space" })).toBe(true);
+        await settle();
+        // A held key repeats, and a repeat toggles nothing.
+        expect(press(" ", { code: "Space", repeat: true })).toBe(false);
+        expect(play).toHaveBeenCalledTimes(1);
+        expect(pause).not.toHaveBeenCalled();
+        // The next press pauses it, once.
+        expect(press(" ", { code: "Space" })).toBe(false);
+        expect(pause).toHaveBeenCalledTimes(1);
+        expect(play).toHaveBeenCalledTimes(1);
+        expect(heard).toHaveBeenCalledTimes(3);
+        expect(playhead).toHaveFocus();
+      } finally {
+        document.removeEventListener("keydown", heard);
+      }
+    });
   });
 
   describe("undo and redo", () => {
@@ -849,10 +917,7 @@ describe("SlideshowEditor", () => {
       expect(option(4)).toHaveAttribute("aria-selected", "true");
       expect(options().filter((o) => o.getAttribute("aria-selected") === "true")).toHaveLength(1);
       await settle();
-      expect(within(screen.getByRole("region", { name: "Preview" })).getByRole("img")).toHaveAttribute(
-        "src",
-        "https://s3.test/preview/p4.jpg",
-      );
+      expect(previewImage()).toHaveAttribute("src", "https://s3.test/preview/p4.jpg");
     });
 
     it("gives each opening a show of its own, as the slideshow is then", () => {
@@ -1026,14 +1091,62 @@ describe("SlideshowEditor", () => {
     });
   });
 
-  it("gives its controls 44 px targets on touch", () => {
-    renderEditor(photoShow(2));
-    for (const name of ["Close", "Undo", "Redo", "Play slideshow", "Settings"]) {
-      expect(headerButton(name)).toHaveClass("touch:min-h-11", "touch:min-w-11");
-    }
-    for (const button of within(toolbar()).getAllByRole("button")) expect(button).toHaveClass("touch:min-h-11", "touch:min-w-11");
+  it("gives its controls 44 px targets on touch", async () => {
+    stubVideos();
+    // The 360° video's own keyframes, which its entry follows without a path of its own.
+    mockApi.getKeyframes.mockResolvedValue([
+      { time: 0, yaw: 0.4, pitch: 0.1, fov: 60 },
+      { time: 10, yaw: 1.4, pitch: 0.1, fov: 60 },
+    ]);
+    renderEditor(
+      makeShow([
+        // A photo with a path of two keyframes, at 1 s and 4 s of its 5.
+        makeSavedEntry(makeItem("p1"), {
+          motion: [
+            { t: 0.2, x: 0.4, y: 0.5, zoom: 2 },
+            { t: 0.8, x: 0.6, y: 0.5, zoom: 2 },
+          ],
+        }),
+        makeSavedEntry(makeItem("w1", { type: "video_360", length: 20 })),
+      ]),
+    );
+    await settle();
+    const touchTarget = (el: Element) => expect(el).toHaveClass("touch:min-h-11", "touch:min-w-11");
+    for (const name of ["Close", "Undo", "Redo", "Play slideshow", "Settings"]) touchTarget(headerButton(name));
+    within(toolbar()).getAllByRole("button").forEach(touchTarget);
     expect(screen.getByRole("textbox", { name: "Slideshow name" })).toHaveClass("touch:min-h-11");
     expect(within(panel()).getByLabelText("Duration (seconds)")).toHaveClass("touch:min-h-11");
+
+    // Under the stage: the camera path's stores, the preview's shapes (each label is the target) and
+    // the photo's playhead.
+    const cameraPath = screen.getByRole("group", { name: "Camera path" });
+    const stores = within(cameraPath).getAllByRole("button");
+    expect(stores.map((b) => b.textContent)).toEqual(["Set start view", "Add keyframe", "Set end view"]);
+    stores.forEach(touchTarget);
+    const shapes = within(cameraPath).getAllByRole("radio");
+    expect(shapes.map((r) => r.closest("label")?.textContent)).toEqual(["Your screen", "16:9", "4:3", "9:16"]);
+    for (const shape of shapes) expect(shape.closest("label")).toHaveClass("touch:min-h-11");
+    expect(screen.getByRole("slider", { name: "Playhead" })).toHaveClass("touch:h-11");
+
+    // In the panel's Keyframes section: each keyframe's Go to, Update and Delete, and Clear path.
+    const keyframes = within(screen.getByRole("region", { name: "Keyframes" }));
+    const rows = keyframes.getAllByRole("button", { name: /^(Go to|Update|Delete) keyframe \d of 2\b/ });
+    expect(rows).toHaveLength(6);
+    rows.forEach(touchTarget);
+    touchTarget(keyframes.getByRole("button", { name: "Clear path" }));
+
+    // A 360° video's: the Go to of each of the video's own keyframes, Own path for this entry, and
+    // the clip's track, which takes the pointer for the playhead on it.
+    fireEvent.click(option(2));
+    await settle();
+    const own = within(screen.getByRole("region", { name: "Keyframes" }));
+    const goTos = own.getAllByRole("button", { name: /^Go to the video's keyframe \d of 2\b/ });
+    expect(goTos).toHaveLength(2);
+    goTos.forEach(touchTarget);
+    touchTarget(own.getByRole("button", { name: "Own path for this entry" }));
+    const playhead = within(screen.getByRole("group", { name: "Clip" })).getByRole("slider", { name: "Playhead" });
+    expect(playhead.closest("[data-clip-track]")).toHaveClass("touch:h-11");
+    within(screen.getByRole("group", { name: "Camera path" })).getAllByRole("button").forEach(touchTarget);
   });
 
   it("stays quick with a thousand entries", () => {

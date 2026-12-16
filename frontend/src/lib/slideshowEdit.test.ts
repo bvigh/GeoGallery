@@ -2,10 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_CLIP_S,
   MAX_ENTRIES,
+  MAX_KEYFRAMES,
   MAX_NAME_CHARS,
+  MAX_PATH_FOV,
   MAX_PHOTO_S,
   MAX_UNDO,
   MIN_CLIP_S,
+  MIN_PATH_FOV,
   MIN_PHOTO_S,
   activeEntry,
   activeIndex,
@@ -32,6 +35,7 @@ import {
   nameProblem,
   parsePhotoDuration,
   parseSeconds,
+  pathProblem,
   sameContent,
   selectedEntries,
   showSeconds,
@@ -40,7 +44,9 @@ import {
   withoutMedia,
 } from "@/lib/slideshowEdit";
 import type { EditorAction, EditorEntry, EditorState } from "@/lib/slideshowEdit";
+import { withKeyframeView } from "@/lib/pathEdit";
 import type {
+  CameraPath,
   FlatKeyframe,
   MediaItem,
   SavedSlideshow,
@@ -1158,5 +1164,263 @@ describe("comparing docs", () => {
     expect(droppedMediaIds(sent, { ...stored, dropped: 2 })).toEqual(["b"]);
     expect(droppedMediaIds(sent, { ...stored, dropped: 0 })).toEqual([]);
     expect(droppedMediaIds(sent, stored)).toEqual([]);
+  });
+});
+
+describe("pathProblem", () => {
+  const flat = (t: number, x = 0.5, y = 0.5, zoom = 1): FlatKeyframe => ({ t, x, y, zoom });
+  const sphere = (t: number, yaw = 0, pitch = 0, fov = 75): SphereKeyframe => ({ t, yaw, pitch, fov });
+  const ONE = "A camera path has at least one keyframe.";
+  const KINDS = "A camera path's keyframes are all of one kind, with four numbers each.";
+  const OTHER = "This camera path is for another kind of item.";
+  const TIMES = "A camera path's times run forward, from 0.";
+  const PHOTO = "A photo's camera path runs from 0 to 1.";
+  const BOUNDS = "A keyframe's view is out of bounds.";
+  const bad = (motion: unknown) => motion as CameraPath;
+
+  it("takes no path, and every path the server takes", () => {
+    expect(pathProblem("photo", null)).toBeNull();
+    expect(pathProblem("photo", [flat(0), flat(1, 1, 0, 16)])).toBeNull();
+    expect(pathProblem("video", [flat(0), flat(86_400, 0, 1, 1)])).toBeNull();
+    expect(pathProblem("photo_360", [sphere(0, -4 * Math.PI, -Math.PI / 2, MIN_PATH_FOV), sphere(1)])).toBeNull();
+    expect(pathProblem("video_360", [sphere(0, 4 * Math.PI, Math.PI / 2, MAX_PATH_FOV), sphere(12.5)])).toBeNull();
+    // One keyframe is a path; the whole range of keyframes too.
+    expect(pathProblem("photo", [flat(0.3)])).toBeNull();
+    const full = Array.from({ length: MAX_KEYFRAMES }, (_, i) => sphere(i));
+    expect(pathProblem("video_360", full)).toBeNull();
+  });
+
+  it("refuses an empty path, a path that is no array, and one past MAX_KEYFRAMES", () => {
+    expect(pathProblem("photo", [])).toBe(ONE);
+    expect(pathProblem("photo", bad({ t: 0, x: 0.5, y: 0.5, zoom: 1 }))).toBe(ONE);
+    const over = Array.from({ length: MAX_KEYFRAMES + 1 }, (_, i) => sphere(i));
+    expect(pathProblem("video_360", over)).toBe(`A camera path holds at most ${MAX_KEYFRAMES} keyframes.`);
+  });
+
+  it("refuses keyframes that are not four numbers of one kind", () => {
+    expect(pathProblem("photo", bad([{ t: 0, x: 0.5, y: 0.5 }]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([{ t: 0, x: 0.5, y: 0.5, zoom: 1, yaw: 0 }]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([{ t: 0, x: 0.5, y: 0.5, scale: 1 }]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([{ t: 0, x: "0.5", y: 0.5, zoom: 1 }]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([{ t: 0, x: NaN, y: 0.5, zoom: 1 }]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([{ t: 0, x: Infinity, y: 0.5, zoom: 1 }]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([null]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([[0, 0.5, 0.5, 1]]))).toBe(KINDS);
+    // An object of another prototype is not what JSON makes.
+    class Keyframe {
+      constructor(
+        public t: number,
+        public x: number,
+        public y: number,
+        public zoom: number,
+      ) {}
+    }
+    expect(pathProblem("photo", bad([new Keyframe(0, 0.5, 0.5, 1)]))).toBe(KINDS);
+    // A path of two kinds, and a later keyframe that lacks a number.
+    expect(pathProblem("photo", bad([flat(0), sphere(1)]))).toBe(KINDS);
+    expect(pathProblem("photo", bad([flat(0), { t: 1, x: 0.5, y: 0.5 }]))).toBe(KINDS);
+    // A hole, which JSON sends as null: every and map would pass over it.
+    const holed: unknown[] = [flat(0)];
+    holed[2] = flat(1);
+    expect(pathProblem("photo", bad(holed))).toBe(KINDS);
+    const trailing: unknown[] = [flat(0), flat(1)];
+    trailing.length = 3;
+    expect(pathProblem("photo", bad(trailing))).toBe(KINDS);
+    // A keyframe with no prototype is a plain object.
+    const bare = Object.assign(Object.create(null) as object, flat(0));
+    expect(pathProblem("photo", bad([bare]))).toBeNull();
+  });
+
+  it("refuses a path of the other kind than the item", () => {
+    expect(pathProblem("photo", [sphere(0)])).toBe(OTHER);
+    expect(pathProblem("video", [sphere(0)])).toBe(OTHER);
+    expect(pathProblem("photo_360", [flat(0)])).toBe(OTHER);
+    expect(pathProblem("video_360", [flat(0)])).toBe(OTHER);
+  });
+
+  it("refuses times that do not run forward from 0 within a day", () => {
+    expect(pathProblem("video", [flat(-0.001)])).toBe(TIMES);
+    expect(pathProblem("video", [flat(86_400.001)])).toBe(TIMES);
+    expect(pathProblem("video", [flat(1), flat(1)])).toBe(TIMES);
+    expect(pathProblem("video", [flat(2), flat(1)])).toBe(TIMES);
+    expect(pathProblem("video_360", [sphere(0), sphere(3), sphere(2)])).toBe(TIMES);
+  });
+
+  it("refuses a photo's time past 1, on flat and 360° photos alike, but not a video's", () => {
+    expect(pathProblem("photo", [flat(0), flat(1.0001)])).toBe(PHOTO);
+    expect(pathProblem("photo_360", [sphere(1.5)])).toBe(PHOTO);
+    expect(pathProblem("video", [flat(1.5)])).toBeNull();
+    expect(pathProblem("video_360", [sphere(1.5)])).toBeNull();
+  });
+
+  // Each bound of each number, just inside (taken) and just outside (refused), on the second of
+  // two keyframes, so a check that reads only the first fails.
+  it.each([
+    { name: "x below 0", type: "photo", inside: flat(1, 0), outside: flat(1, -0.0001) },
+    { name: "x above 1", type: "photo", inside: flat(1, 1), outside: flat(1, 1.0001) },
+    { name: "y below 0", type: "video", inside: flat(1, 0.5, 0), outside: flat(1, 0.5, -0.0001) },
+    { name: "y above 1", type: "video", inside: flat(1, 0.5, 1), outside: flat(1, 0.5, 1.0001) },
+    { name: "zoom below 1", type: "photo", inside: flat(1, 0.5, 0.5, 1), outside: flat(1, 0.5, 0.5, 0.999) },
+    { name: "zoom above 16", type: "photo", inside: flat(1, 0.5, 0.5, 16), outside: flat(1, 0.5, 0.5, 16.001) },
+    { name: "yaw below -4π", type: "photo_360", inside: sphere(1, -4 * Math.PI), outside: sphere(1, -4 * Math.PI - 0.001) },
+    { name: "yaw above 4π", type: "video_360", inside: sphere(1, 4 * Math.PI), outside: sphere(1, 4 * Math.PI + 0.001) },
+    { name: "pitch below -π/2", type: "photo_360", inside: sphere(1, 0, -Math.PI / 2), outside: sphere(1, 0, -Math.PI / 2 - 0.001) },
+    { name: "pitch above π/2", type: "video_360", inside: sphere(1, 0, Math.PI / 2), outside: sphere(1, 0, Math.PI / 2 + 0.001) },
+    { name: "fov below 30", type: "photo_360", inside: sphere(1, 0, 0, MIN_PATH_FOV), outside: sphere(1, 0, 0, MIN_PATH_FOV - 0.01) },
+    { name: "fov above 110", type: "video_360", inside: sphere(1, 0, 0, MAX_PATH_FOV), outside: sphere(1, 0, 0, MAX_PATH_FOV + 0.01) },
+  ] as const)("refuses $name, and takes the bound itself", ({ type, inside, outside }) => {
+    const first = "yaw" in inside ? sphere(0) : flat(0);
+    expect(pathProblem(type, bad([first, inside]))).toBeNull();
+    expect(pathProblem(type, bad([first, outside]))).toBe(BOUNDS);
+  });
+
+  // Not quite the server's order (it checks the item last), which only changes the reason given
+  // for a path that breaks two rules: each pair of neighbours here gives the earlier one's.
+  it("checks in one order: the count, the kinds, the item, the times, a photo's end, the bounds", () => {
+    // Too many, and one of them not a keyframe: the count first.
+    const over: unknown[] = Array.from({ length: MAX_KEYFRAMES + 1 }, (_, i) => sphere(i));
+    over[3] = { t: 3 };
+    expect(pathProblem("video_360", bad(over))).toBe(`A camera path holds at most ${MAX_KEYFRAMES} keyframes.`);
+    // Of two kinds, the first of them not the item's: the kinds first.
+    expect(pathProblem("photo_360", bad([flat(0), sphere(1)]))).toBe(KINDS);
+    // The other kind and out of order: the kind first.
+    expect(pathProblem("photo", [sphere(0.5), sphere(0.2)])).toBe(OTHER);
+    // Out of order, and past a photo's end: the times first.
+    expect(pathProblem("photo", [flat(3), flat(2)])).toBe(TIMES);
+    // Out of bounds and out of order: the times first.
+    expect(pathProblem("photo", [flat(0.5, 2), flat(0.2)])).toBe(TIMES);
+    // Past a photo's end and out of bounds: the end first.
+    expect(pathProblem("photo", [flat(2, 2)])).toBe(PHOTO);
+  });
+});
+
+describe("setMotion", () => {
+  // Frozen, as a stored path is shared by duplicated entries and by the undo steps: a write to one
+  // throws, so no test passes by changing a path in place.
+  function frozenPath<K extends object>(keyframes: K[]): K[] {
+    keyframes.forEach((k) => Object.freeze(k));
+    return Object.freeze(keyframes) as K[];
+  }
+  const flatPath = frozenPath<FlatKeyframe>([
+    { t: 0, x: 0.5, y: 0.5, zoom: 1 },
+    { t: 1, x: 0.3, y: 0.4, zoom: 2 },
+  ]);
+  const spherePath = frozenPath<SphereKeyframe>([
+    { t: 0, yaw: 0.2, pitch: 0, fov: 75 },
+    { t: 4, yaw: 1, pitch: 0.1, fov: 60 },
+  ]);
+  const mixedShow = () =>
+    initialEditor(
+      show([
+        entry(item("p")),
+        entry(item("v", { type: "video", length: 20 })),
+        entry(item("q", { type: "photo_360" })),
+        entry(item("w", { type: "video_360", length: 20 })),
+      ]),
+    );
+
+  it("stores the path itself on the entry, as one undo step that undo and redo take back and forth", () => {
+    const s0 = mixedShow();
+    const key = keyOf(s0, "p");
+    const s1 = run(s0, { type: "setMotion", key, motion: flatPath });
+    expect(s1.doc.entries[0].motion).toBe(flatPath);
+    expect(s1.past).toHaveLength(1);
+    expect(s1.doc.entries.slice(1).map((e) => e.motion)).toEqual([null, null, null]);
+    const u = run(s1, { type: "undo" });
+    expect(u.doc).toBe(s0.doc);
+    expect(run(u, { type: "redo" }).doc.entries[0].motion).toBe(flatPath);
+    // Back to the default motion is a step of its own.
+    const cleared = run(s1, { type: "setMotion", key, motion: null });
+    expect(cleared.doc.entries[0].motion).toBeNull();
+    expect(cleared.past).toHaveLength(2);
+  });
+
+  it("is never coalesced with the edit before it", () => {
+    const s0 = mixedShow();
+    const key = keyOf(s0, "p");
+    const typed = run(s0, { type: "rename", name: "Sum", coalesce: "name" });
+    const s1 = run(typed, { type: "setMotion", key, motion: flatPath }, { type: "rename", name: "Summ", coalesce: "name" });
+    expect(s1.past).toHaveLength(3);
+    const second: FlatKeyframe[] = [flatPath[0], { ...flatPath[1], x: 0.2 }];
+    const s2 = run(s1, { type: "setMotion", key, motion: second });
+    expect(s2.past).toHaveLength(4);
+  });
+
+  it("makes two stores in a row two undo steps, taken back one at a time", () => {
+    const s0 = mixedShow();
+    const key = keyOf(s0, "p");
+    const second = frozenPath<FlatKeyframe>([flatPath[0], { ...flatPath[1], x: 0.2 }]);
+    const s2 = run(s0, { type: "setMotion", key, motion: flatPath }, { type: "setMotion", key, motion: second });
+    expect(s2.past).toHaveLength(2);
+    expect(s2.doc.entries[0].motion).toBe(second);
+    const once = run(s2, { type: "undo" });
+    expect(once.doc.entries[0].motion).toBe(flatPath);
+    const twice = run(once, { type: "undo" });
+    expect(twice.doc).toBe(s0.doc);
+    expect(run(twice, { type: "redo" }).doc.entries[0].motion).toBe(flatPath);
+    expect(run(twice, { type: "redo" }, { type: "redo" }).doc.entries[0].motion).toBe(second);
+  });
+
+  it("takes a path of each kind on its own kind of item", () => {
+    const s0 = mixedShow();
+    const v = run(s0, { type: "setMotion", key: keyOf(s0, "v"), motion: [flatPath[0], { ...flatPath[1], t: 12 }] });
+    expect(v.doc.entries[1].motion).toHaveLength(2);
+    const q = run(s0, { type: "setMotion", key: keyOf(s0, "q"), motion: [spherePath[0], { ...spherePath[1], t: 1 }] });
+    expect(q.doc.entries[2].motion).toHaveLength(2);
+    const w = run(s0, { type: "setMotion", key: keyOf(s0, "w"), motion: spherePath });
+    expect(w.doc.entries[3].motion).toBe(spherePath);
+  });
+
+  it("changes nothing for a path the server would refuse, or the same path by value", () => {
+    const s0 = mixedShow();
+    const p = keyOf(s0, "p");
+    const w = keyOf(s0, "w");
+    const refused: CameraPath[] = [
+      [],
+      spherePath, // the other kind
+      [flatPath[0], { ...flatPath[1], t: 1.5 }], // a photo's time past 1
+      [flatPath[1], flatPath[0]], // backwards
+      Array.from({ length: MAX_KEYFRAMES + 1 }, (_, i) => ({ t: i / (MAX_KEYFRAMES + 1), x: 0.5, y: 0.5, zoom: 1 })),
+      [{ t: 0, x: 0.5, y: 0.5, zoom: 1, extra: 1 } as unknown as FlatKeyframe],
+    ];
+    for (const motion of refused) expect(run(s0, { type: "setMotion", key: p, motion })).toBe(s0);
+    expect(run(s0, { type: "setMotion", key: w, motion: flatPath })).toBe(s0);
+    // null on an entry without a path, and a key no entry has.
+    expect(run(s0, { type: "setMotion", key: p, motion: null })).toBe(s0);
+    expect(run(s0, { type: "setMotion", key: "no such key", motion: flatPath })).toBe(s0);
+    // The same path again, as a copy.
+    const s1 = run(s0, { type: "setMotion", key: p, motion: flatPath });
+    expect(run(s1, { type: "setMotion", key: p, motion: flatPath.map((k) => ({ ...k })) })).toBe(s1);
+  });
+
+  it("changes one of two duplicated entries with Update's path, and leaves the other and the undone doc as they were", () => {
+    const s0 = selecting(mixedShow(), "p");
+    const withPath = run(s0, { type: "setMotion", key: keyOf(s0, "p"), motion: flatPath });
+    const dup = run(withPath, { type: "duplicate" });
+    const [first, copy] = dup.doc.entries.filter((e) => e.media_id === "p");
+    // The copy shares the path, as a duplicate does; the path is frozen, so Update cannot write
+    // into it.
+    expect(copy.motion).toBe(first.motion);
+    expect(Object.isFrozen(flatPath) && Object.isFrozen(flatPath[1])).toBe(true);
+    const updated = withKeyframeView(copy.motion!, 1, { kind: "flat", view: { x: 0.7, y: 0.6, zoom: 3 } })!;
+    const s1 = run(dup, { type: "setMotion", key: copy.key, motion: updated });
+    expect(s1.past).toHaveLength(dup.past.length + 1);
+    const [firstAfter, copyAfter] = s1.doc.entries.filter((e) => e.media_id === "p");
+    expect(copyAfter.motion).toEqual([flatPath[0], { t: 1, x: 0.7, y: 0.6, zoom: 3 }]);
+    expect(firstAfter.motion).toBe(flatPath);
+    expect(flatPath[1]).toEqual({ t: 1, x: 0.3, y: 0.4, zoom: 2 });
+    const undone = run(s1, { type: "undo" });
+    expect(undone.doc).toBe(dup.doc);
+    expect(undone.doc.entries.filter((e) => e.media_id === "p").map((e) => e.motion)).toEqual([flatPath, flatPath]);
+  });
+
+  it("leaves what is saved and compared to the path: toSaveInput sends it, sameContent sees it", () => {
+    const s0 = mixedShow();
+    const s1 = run(s0, { type: "setMotion", key: keyOf(s0, "p"), motion: flatPath });
+    expect(toSaveInput(s1.doc, 4).entries[0].motion).toBe(flatPath);
+    expect(sameContent(s0.doc, s1.doc)).toBe(false);
+    const moved: FlatKeyframe[] = [flatPath[0], { ...flatPath[1], zoom: 2.5 }];
+    const s2 = run(s1, { type: "setMotion", key: keyOf(s0, "p"), motion: moved });
+    expect(sameContent(s1.doc, s2.doc)).toBe(false);
   });
 });

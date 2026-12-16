@@ -12,11 +12,21 @@ import {
   stubPointerCapture,
   wheel,
 } from "@/components/viewer/viewerTestUtils";
-import { AUTO_TURN_RAD_PER_S, autoFlatPath, flatTransform, flatViewAt } from "@/lib/cameraPath";
+import { maxFovFor } from "@/components/viewer/sphereMath";
+import {
+  AUTO_TURN_RAD_PER_S,
+  autoFlatPath,
+  flatTransform,
+  flatViewAt,
+  interpolateKeyframes,
+  sphereViewAt,
+  type FlatView,
+  type SphereAngles,
+} from "@/lib/cameraPath";
 import { GALLERY_SETTINGS } from "@/lib/slideshow";
 import { toTransform } from "@/lib/zoom";
 import type { FlatKeyframe, OrientationKeyframe, SlideshowEntry, SphereKeyframe } from "@/types";
-import type { Prepared, Slide, SlideContext } from "./contracts";
+import type { Prepared, Slide, SlideContext, SlideEdit, StageView } from "./contracts";
 import { createSlide } from "./slides";
 import { makeEntry } from "./slideshowTestUtils";
 
@@ -897,6 +907,687 @@ describe("createSlide", () => {
       const second = photoSlide({ index: 1 }).slide;
       first.dispose();
       expect([...stage.children]).toEqual([second.layer]);
+    });
+  });
+});
+
+describe("edit (the editor)", () => {
+  // The editor's stage makes its slides as for reduced motion, so nothing moves by itself.
+  const EDITOR: Partial<SlideContext> = { index: 0, count: 1, reducedMotion: true };
+  const NATURAL = { width: 4000, height: 3000 };
+  const VIDEO_NATURAL = { width: 1920, height: 1080 };
+
+  // A photo's path, by fractions of its slide: at 0.5 the centre is half way and the zoom 2.
+  const path: FlatKeyframe[] = [
+    { t: 0, x: 0.5, y: 0.5, zoom: 1 },
+    { t: 1, x: 0.25, y: 0.75, zoom: 4 },
+  ];
+  // The same moves in a video's seconds: half way at 5 s.
+  const videoPath: FlatKeyframe[] = [
+    { t: 0, x: 0.5, y: 0.5, zoom: 1 },
+    { t: 10, x: 0.25, y: 0.75, zoom: 4 },
+  ];
+  const HALF_WAY: FlatView = { x: 0.375, y: 0.625, zoom: 2 };
+  // Where an author framed the picture.
+  const framed: FlatView = { x: 0.6, y: 0.4, zoom: 2 };
+
+  const spherePath: SphereKeyframe[] = [
+    { t: 0, yaw: 0, pitch: 0, fov: 90 },
+    { t: 1, yaw: 1, pitch: 0.2, fov: 50 },
+  ];
+  // A 360° video's own keyframes, and an entry's own path over them: at 2 s, yaw 0.5 and -0.75.
+  const keyframes: OrientationKeyframe[] = [
+    { time: 0, yaw: 0, pitch: 0, fov: 90 },
+    { time: 4, yaw: 1, pitch: 0.2, fov: 50 },
+  ];
+  const ownPath: SphereKeyframe[] = [
+    { t: 0, yaw: -1, pitch: 0, fov: 60 },
+    { t: 4, yaw: -0.5, pitch: 0, fov: 60 },
+  ];
+
+  function editOf(slide: Slide): SlideEdit {
+    if (!slide.edit) throw new Error("the slide has no edit API");
+    return slide.edit;
+  }
+
+  // What a keyframe stored from the slide now would hold, of the kind it must be.
+  function flatView(slide: Slide): FlatView {
+    const seen = editOf(slide).view();
+    if (seen.kind !== "flat") throw new Error(`a ${seen.kind} view`);
+    return seen.view;
+  }
+
+  function sphereView(slide: Slide): SphereAngles {
+    const seen = editOf(slide).view();
+    if (seen.kind !== "sphere") throw new Error(`a ${seen.kind} view`);
+    return seen.view;
+  }
+
+  describe("a flat slide", () => {
+    it("views the whole picture without a path, and the path's view at the time last drawn", () => {
+      const still = photoSlide(EDITOR).slide;
+      still.frame(0.5, 0);
+      expect(editOf(still).view()).toEqual({ kind: "flat", view: { x: 0.5, y: 0.5, zoom: 1 } });
+
+      const photo = photoSlide(EDITOR, makeEntry("a", {}, { motion: path })).slide;
+      photo.frame(0.5, 0);
+      expect(editOf(photo).view()).toEqual({ kind: "flat", view: HALF_WAY });
+      photo.frame(1, 16);
+      expect(flatView(photo)).toEqual({ x: 0.25, y: 0.75, zoom: 4 });
+
+      const video = videoSlide(makeEntry("v", { media_type: "video" }, { motion: videoPath })).slide;
+      video.frame(5, 16);
+      expect(flatView(video)).toEqual(HALF_WAY);
+    });
+
+    it("views the path's own view, not what this stage clamps it to", () => {
+      // Zoomed 1.5×, the 4:3 photo is 900 px wide on the 800 px stage, so a centre left of 4/9 of
+      // it would leave an empty edge: the photo is drawn against its left edge, as for 4/9.
+      const near: FlatView = { x: 0.05, y: 0.5, zoom: 1.5 };
+      const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: [{ t: 0, ...near }] }));
+      slide.frame(0, 0);
+      expect(img.style.transform).toBe(expected({ ...near, x: 4 / 9 }, NATURAL));
+      expect(img.style.transform).toBe("translate(-150px, -112.5px) scale(1.5)");
+      expect(flatView(slide)).toEqual(near);
+    });
+
+    it("gives a new object on every call and keeps none of the objects it is given", () => {
+      const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
+      const edit = editOf(slide);
+      slide.frame(0.5, 0);
+      const first = edit.view();
+      const second = edit.view();
+      expect(second).toEqual(first);
+      expect(second).not.toBe(first);
+      expect(second.view).not.toBe(first.view);
+      flatView(slide).zoom = 9;
+      expect(flatView(slide)).toEqual(HALF_WAY);
+
+      // The whole picture of a slide without a path too, never the shared, frozen still view.
+      const still = photoSlide(EDITOR).slide;
+      expect(flatView(still)).not.toBe(flatView(still));
+      flatView(still).zoom = 9;
+      expect(flatView(still)).toEqual({ x: 0.5, y: 0.5, zoom: 1 });
+
+      // A look is copied in and out.
+      const given = { ...framed };
+      edit.look({ kind: "flat", view: given });
+      given.zoom = 9;
+      flatView(slide).x = 0;
+      expect(flatView(slide)).toEqual(framed);
+      slide.frame(0.5, 0);
+      expect(img.style.transform).toBe(expected(framed, NATURAL));
+    });
+
+    it("draws a look on the next frame and holds it through frames without playing time", () => {
+      const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
+      slide.frame(0.5, 0);
+      const onPath = img.style.transform;
+      expect(onPath).toBe(expected(HALF_WAY, NATURAL));
+
+      editOf(slide).look({ kind: "flat", view: framed });
+      expect(img.style.transform).toBe(onPath);
+      expect(flatView(slide)).toEqual(framed);
+      slide.frame(0.5, 0);
+      expect(img.style.transform).toBe(expected(framed, NATURAL));
+      // At any time, as long as no playing time passes.
+      for (const t of [0, 0.25, 1]) {
+        slide.frame(t, 0);
+        expect(img.style.transform).toBe(expected(framed, NATURAL));
+      }
+      expect(flatView(slide)).toEqual(framed);
+    });
+
+    it.each<[string, (slide: Slide) => void]>([
+      ["release()", (slide) => editOf(slide).release()],
+      ["setPath()", (slide) => editOf(slide).setPath(path, null)],
+      ["endLook()", (slide) => slide.endLook()],
+      ["a frame with playing time", (slide) => slide.frame(0.5, 16)],
+    ])("ends a look on %s: the path is drawn again", (_name, end) => {
+      const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
+      editOf(slide).look({ kind: "flat", view: framed });
+      slide.frame(0.5, 0);
+      expect(img.style.transform).toBe(expected(framed, NATURAL));
+
+      end(slide);
+      expect(flatView(slide)).toEqual(HALF_WAY);
+      slide.frame(0.5, 0);
+      expect(img.style.transform).toBe(expected(HALF_WAY, NATURAL));
+    });
+
+    it("draws the path in the frame with playing time itself, not the look that frame ends", () => {
+      const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
+      editOf(slide).look({ kind: "flat", view: framed });
+      slide.frame(0.25, 0);
+      expect(img.style.transform).toBe(expected(framed, NATURAL));
+
+      // Playing starts: its first frame is on the path, never one frame more of the look.
+      slide.frame(0.5, 16);
+      expect(img.style.transform).toBe(expected(HALF_WAY, NATURAL));
+    });
+
+    it("ignores a look of the other kind, also while it holds one", () => {
+      const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
+      const edit = editOf(slide);
+      slide.frame(0.5, 0);
+      edit.look({ kind: "sphere", view: { yaw: 1, pitch: 0.2, fov: 60 } });
+      slide.frame(0.5, 0);
+      expect(img.style.transform).toBe(expected(HALF_WAY, NATURAL));
+      expect(flatView(slide)).toEqual(HALF_WAY);
+
+      edit.look({ kind: "flat", view: framed });
+      edit.look({ kind: "sphere", view: { yaw: 1, pitch: 0.2, fov: 60 } });
+      slide.frame(0.5, 0);
+      expect(img.style.transform).toBe(expected(framed, NATURAL));
+      expect(flatView(slide)).toEqual(framed);
+    });
+
+    it("follows a new path from the next frame on, with the same element in the same layer", () => {
+      const { video, slide } = videoSlide();
+      const edit = editOf(slide);
+      const layer = slide.layer;
+      slide.frame(5, 0);
+      expect(video.style.transform).toBe(IDENTITY);
+
+      edit.setPath(videoPath, null);
+      expect(video.style.transform).toBe(IDENTITY);
+      expect(flatView(slide)).toEqual(HALF_WAY);
+      slide.frame(5, 0);
+      expect(video.style.transform).toBe(expected(HALF_WAY, VIDEO_NATURAL));
+      expect([...stage.children]).toEqual([layer]);
+      expect([...layer.children]).toEqual([video]);
+
+      // A path of the other kind counts as none, as null does: the whole picture again.
+      edit.setPath(spherePath, null);
+      slide.frame(5, 0);
+      expect(video.style.transform).toBe(IDENTITY);
+      expect(flatView(slide)).toEqual({ x: 0.5, y: 0.5, zoom: 1 });
+      edit.setPath(videoPath, keyframes);
+      slide.frame(5, 0);
+      expect(video.style.transform).toBe(expected(HALF_WAY, VIDEO_NATURAL));
+      edit.setPath(null, keyframes);
+      slide.frame(5, 0);
+      expect(video.style.transform).toBe(IDENTITY);
+    });
+
+    it("gives a video a layer of its own only while a path of two keyframes or more moves it", () => {
+      const { video, slide } = videoSlide();
+      const edit = editOf(slide);
+      expect(video.style.willChange).toBe("");
+      edit.setPath(videoPath, null);
+      expect(video.style.willChange).toBe("transform");
+      edit.setPath(videoPath.slice(0, 1), null);
+      expect(video.style.willChange).toBe("");
+      edit.setPath(videoPath, null);
+      edit.setPath(null, null);
+      expect(video.style.willChange).toBe("");
+      edit.setPath(videoPath, null);
+      edit.setPath(spherePath, null);
+      expect(video.style.willChange).toBe("");
+    });
+
+    // The joins between a photo's raster tiles showed as lines (docs/slideshow.md, Step 1).
+    it("never gives a photo a layer of its own, whatever path it is given", () => {
+      const { img, slide } = photoSlide(EDITOR);
+      for (const next of [path, path.slice(0, 1), null]) {
+        editOf(slide).setPath(next, null);
+        slide.frame(0.5, 0);
+        expect(img.style.willChange).toBe("");
+      }
+    });
+
+    it.each<[string, (motion?: FlatKeyframe[]) => { el: HTMLElement; slide: Slide }, FlatKeyframe[], number[]]>([
+      [
+        "a photo, by fractions of its slide",
+        (motion) => {
+          const { img, slide } = photoSlide({}, makeEntry("a", {}, { motion }));
+          return { el: img, slide };
+        },
+        path,
+        [0, 0.25, 0.5, 0.75, 1],
+      ],
+      [
+        "a video, by its seconds",
+        (motion) => {
+          const { video, slide } = videoSlide(makeEntry("v", { media_type: "video" }, { motion }));
+          return { el: video, slide };
+        },
+        videoPath,
+        [0, 2.5, 5, 7.5, 10, 12],
+      ],
+    ])("draws %s alike whether it was made with a path or given it", (_name, show, motion, times) => {
+      const made = show(motion);
+      // A photo made without a path is on its automatic motion until it is given one.
+      const given = show();
+      editOf(given.slide).setPath(motion, null);
+      for (const t of times) {
+        made.slide.frame(t, 16);
+        given.slide.frame(t, 16);
+        expect(given.el.style.transform).toBe(made.el.style.transform);
+      }
+      expect(made.el.style.transform).not.toBe(IDENTITY);
+      expect(given.el.style.willChange).toBe(made.el.style.willChange);
+    });
+
+    it("leaves its element to the slide that shows it next once disposed", () => {
+      const first = videoSlide();
+      first.slide.dispose();
+      const second = videoSlide(makeEntry("w", { media_type: "video" }, { motion: videoPath }), first.video);
+      second.slide.frame(5, 16);
+      const transform = first.video.style.transform;
+
+      const edit = editOf(first.slide);
+      edit.setPath(null, null);
+      edit.look({ kind: "flat", view: framed });
+      first.slide.frame(5, 0);
+      expect(first.video.style.willChange).toBe("transform");
+      expect(first.video.style.transform).toBe(transform);
+    });
+  });
+
+  describe("a 360° slide", () => {
+    it("views where the path has the view at the time last drawn, a new object every time", () => {
+      const { slide } = spherePhoto(sphereEntry({}, spherePath), EDITOR);
+      slide.frame(0.5, 0);
+      expect(editOf(slide).view()).toEqual({ kind: "sphere", view: sphereViewAt(spherePath, 0.5) });
+      expect(editOf(slide).view().view).not.toBe(editOf(slide).view().view);
+      sphereView(slide).yaw = 3;
+      slide.frame(1, 16);
+      expect(sphereView(slide)).toEqual({ yaw: 1, pitch: 0.2, fov: 50 });
+    });
+
+    it("views a path's view as the path holds it, where the camera shows it otherwise", () => {
+      // A stage taller than wide: the camera shows at most about 92° across it.
+      size.w = 300;
+      size.h = 800;
+      const held: SphereKeyframe = { t: 0, yaw: 3.5, pitch: 0.2, fov: 110 };
+      const { slide } = spherePhoto(sphereEntry({}, [held]), EDITOR);
+      slide.frame(0, 0);
+      // As stored, so a keyframe stored from it without a drag changes nothing.
+      expect(sphereView(slide)).toEqual({ yaw: 3.5, pitch: 0.2, fov: 110 });
+
+      // A look at that view is read as drawn: the yaw within ±π, the field of view the stage shows.
+      editOf(slide).look({ kind: "sphere", view: { yaw: 3.5, pitch: 0.2, fov: 110 } });
+      const drawn = sphereView(slide);
+      expect(drawn.yaw).toBeCloseTo(3.5 - 2 * Math.PI, 6);
+      expect(drawn.pitch).toBeCloseTo(0.2, 6);
+      expect(drawn.fov).toBeCloseTo(maxFovFor(300 / 800), 6);
+      expect(drawn.fov).toBeLessThan(100);
+    });
+
+    it("views the camera on screen while a drag's look holds", () => {
+      const { slide, canvas } = spherePhoto(sphereEntry({}, spherePath), EDITOR);
+      slide.frame(0.5, 0);
+      drag(canvas);
+      const dragged = camera();
+      expect(Math.abs(dragged.yaw - 0.5)).toBeGreaterThan(0.1);
+      const seen = sphereView(slide);
+      expect(seen.yaw).toBeCloseTo(dragged.yaw, 9);
+      expect(seen.pitch).toBeCloseTo(dragged.pitch, 9);
+      expect(seen.fov).toBeCloseTo(dragged.fov, 9);
+    });
+
+    it("turns the camera at once on look(), holds it without playing time, and blends back as after a drag", () => {
+      const { slide } = spherePhoto(sphereEntry({}, [{ t: 0, yaw: 0.5, pitch: 0, fov: 75 }]), EDITOR);
+      slide.frame(0, 0);
+      editOf(slide).look({ kind: "sphere", view: { yaw: 1, pitch: 0, fov: 60 } });
+      // Before any frame draws it.
+      expect(camera().yaw).toBeCloseTo(1, 6);
+      expect(camera().fov).toBeCloseTo(60, 9);
+      for (let i = 0; i < 100; i++) slide.frame(0.5, 0);
+      expect(camera().yaw).toBeCloseTo(1, 6);
+
+      // Five seconds of playing time hold it, and the path takes it back over the next second.
+      slide.frame(0.5, 5000);
+      expect(camera().yaw).toBeCloseTo(1, 6);
+      slide.frame(0.5, 500);
+      expect(camera().yaw).toBeCloseTo(0.75, 6);
+      expect(camera().fov).toBeCloseTo(67.5, 6);
+      // Half way back, the view is what is on screen.
+      expect(sphereView(slide).yaw).toBeCloseTo(0.75, 6);
+      slide.frame(0.5, 500);
+      expect(camera().yaw).toBeCloseTo(0.5, 6);
+      expect(camera().fov).toBeCloseTo(75, 9);
+      expect(sphereView(slide)).toEqual({ yaw: 0.5, pitch: 0, fov: 75 });
+    });
+
+    it("holds again on a look() in the middle of the blend back, and blends back from that look", () => {
+      const { slide } = spherePhoto(sphereEntry({}, [{ t: 0, yaw: 0.5, pitch: 0, fov: 75 }]), EDITOR);
+      const edit = editOf(slide);
+      slide.frame(0, 0);
+      edit.look({ kind: "sphere", view: { yaw: 1, pitch: 0, fov: 60 } });
+      slide.frame(0, 5000);
+      slide.frame(0, 500);
+      expect(camera().yaw).toBeCloseTo(0.75, 6);
+
+      edit.look({ kind: "sphere", view: { yaw: -0.5, pitch: 0, fov: 60 } });
+      expect(camera().yaw).toBeCloseTo(-0.5, 6);
+      // A whole hold again, though more than one has passed since the first look.
+      slide.frame(0, 4900);
+      expect(camera().yaw).toBeCloseTo(-0.5, 6);
+      // Then a blend from this look, not from where the first blend began.
+      slide.frame(0, 600);
+      expect(camera().yaw).toBeCloseTo(0, 6);
+      expect(camera().fov).toBeCloseTo(67.5, 6);
+      slide.frame(0, 500);
+      expect(camera().yaw).toBeCloseTo(0.5, 6);
+      expect(camera().fov).toBeCloseTo(75, 9);
+    });
+
+    it.each<[string, (edit: SlideEdit) => void]>([
+      ["release()", (edit) => edit.release()],
+      ["setPath()", (edit) => edit.setPath(spherePath, null)],
+    ])("ends a look at once on %s: the next frame is on the path, with no blend", (_name, end) => {
+      const { slide, canvas } = spherePhoto(sphereEntry({}, spherePath), EDITOR);
+      const edit = editOf(slide);
+      slide.frame(0.5, 0);
+      edit.look({ kind: "sphere", view: { yaw: 2, pitch: 0.3, fov: 60 } });
+      slide.frame(0.5, 0);
+
+      end(edit);
+      // The camera is turned back by the next frame; the view is the path's at once.
+      expect(camera().yaw).toBeCloseTo(2, 6);
+      expect(sphereView(slide)).toEqual(sphereViewAt(spherePath, 0.5));
+      slide.frame(0.5, 0);
+      const onPath = sphereViewAt(spherePath, 0.5)!;
+      expect(camera().yaw).toBeCloseTo(onPath.yaw, 6);
+      expect(camera().pitch).toBeCloseTo(onPath.pitch, 6);
+      expect(camera().fov).toBeCloseTo(onPath.fov, 9);
+
+      // A drag's look ends the same way.
+      drag(canvas);
+      slide.frame(0.5, 0);
+      expect(Math.abs(camera().yaw - onPath.yaw)).toBeGreaterThan(0.1);
+      end(edit);
+      slide.frame(0.5, 0);
+      expect(camera().yaw).toBeCloseTo(onPath.yaw, 6);
+    });
+
+    it.each<[string, StageView]>([
+      ["of the other kind", { kind: "flat", view: framed }],
+      ["whose yaw is not a number", { kind: "sphere", view: { yaw: NaN, pitch: 0.3, fov: 60 } }],
+      ["whose pitch is infinite", { kind: "sphere", view: { yaw: 2, pitch: Infinity, fov: 60 } }],
+      ["whose yaw is minus infinity", { kind: "sphere", view: { yaw: -Infinity, pitch: 0.3, fov: 60 } }],
+      ["whose field of view is not a number", { kind: "sphere", view: { yaw: 2, pitch: 0.3, fov: NaN } }],
+    ])("ignores a look %s: it turns, holds and takes nothing", (_name, look) => {
+      const { slide } = spherePhoto(sphereEntry({}, spherePath), EDITOR);
+      slide.frame(0.5, 0);
+      const before = camera();
+      editOf(slide).look(look);
+      expect(camera()).toEqual(before);
+      // Nothing holds the view: it goes on along the path, though no playing time passes.
+      slide.frame(1, 0);
+      expect(camera().yaw).toBeCloseTo(1, 6);
+      expect(camera().fov).toBeCloseTo(50, 9);
+      expect(sphereView(slide)).toEqual({ yaw: 1, pitch: 0.2, fov: 50 });
+      slide.dispose();
+
+      // Nor does it make a show's slide the editor's: a view dragged where nothing moves it stays.
+      const shown = spherePhoto(sphereEntry({ initial_yaw: 1 }), EDITOR);
+      shown.slide.frame(0, 0);
+      editOf(shown.slide).look(look);
+      drag(shown.canvas);
+      const dragged = camera().yaw;
+      expect(Math.abs(dragged - 1)).toBeGreaterThan(0.1);
+      shown.slide.frame(0.5, 7000);
+      shown.slide.frame(1, 16);
+      expect(camera().yaw).toBeCloseTo(dragged, 6);
+    });
+
+    it("takes a 360° photo back to its default view without a path; the show's slide keeps a dragged view", () => {
+      // The show's slide, which no edit call holds: nothing moves it, so a drag stays.
+      const shown = spherePhoto(sphereEntry({ initial_yaw: 1 }), EDITOR);
+      shown.slide.frame(0, 0);
+      drag(shown.canvas);
+      const dragged = camera().yaw;
+      expect(Math.abs(dragged - 1)).toBeGreaterThan(0.1);
+      shown.slide.frame(0.5, 7000);
+      shown.slide.endLook();
+      shown.slide.frame(1, 7000);
+      expect(camera().yaw).toBeCloseTo(dragged, 6);
+      // Reading its view is no edit: it still stays.
+      expect(sphereView(shown.slide).yaw).toBeCloseTo(dragged, 9);
+      shown.slide.frame(1, 16);
+      expect(camera().yaw).toBeCloseTo(dragged, 6);
+      shown.slide.dispose();
+
+      // The editor's: a cleared path takes the view to the item's default view.
+      const item = { initial_yaw: 1, initial_pitch: 0.25, initial_fov: 60 };
+      const edited = spherePhoto(sphereEntry(item, spherePath), EDITOR);
+      edited.slide.frame(0.5, 0);
+      expect(camera().yaw).toBeCloseTo(0.5, 6);
+      editOf(edited.slide).setPath(null, null);
+      expect(sphereView(edited.slide)).toEqual({ yaw: 1, pitch: 0.25, fov: 60 });
+      // A copy: changing it moves neither the next view nor what is drawn.
+      sphereView(edited.slide).yaw = 3;
+      expect(sphereView(edited.slide)).toEqual({ yaw: 1, pitch: 0.25, fov: 60 });
+      edited.slide.frame(0.5, 0);
+      expect(camera().yaw).toBeCloseTo(1, 6);
+      expect(camera().pitch).toBeCloseTo(0.25, 6);
+      expect(camera().fov).toBeCloseTo(60, 9);
+      // And a drag released there goes back to it.
+      drag(edited.canvas);
+      edited.slide.frame(0.5, 0);
+      expect(Math.abs(camera().yaw - 1)).toBeGreaterThan(0.1);
+      editOf(edited.slide).release();
+      edited.slide.frame(0.5, 0);
+      expect(camera().yaw).toBeCloseTo(1, 6);
+    });
+
+    it.each<[string, (slide: Slide, canvas: Element) => void]>([
+      [
+        "look(), once its hold is over",
+        (slide) => {
+          editOf(slide).look({ kind: "sphere", view: { yaw: 2, pitch: 0, fov: 60 } });
+          slide.frame(0.5, 5000);
+          expect(camera().yaw).toBeCloseTo(2, 6);
+          slide.frame(0.5, 1000);
+        },
+      ],
+      [
+        "release(), after a drag",
+        (slide, canvas) => {
+          drag(canvas);
+          slide.frame(0.5, 0);
+          expect(Math.abs(camera().yaw - 1)).toBeGreaterThan(0.1);
+          editOf(slide).release();
+          slide.frame(0.5, 0);
+        },
+      ],
+    ])("holds a slide that nothing moves for the editor from its first %s: back on the item's default view", (_name, act) => {
+      const { slide, canvas } = spherePhoto(sphereEntry({ initial_yaw: 1, initial_pitch: 0.25 }), EDITOR);
+      slide.frame(0, 0);
+      act(slide, canvas);
+      expect(camera().yaw).toBeCloseTo(1, 6);
+      expect(camera().pitch).toBeCloseTo(0.25, 6);
+      expect(camera().fov).toBeCloseTo(75, 9);
+      expect(sphereView(slide)).toEqual({ yaw: 1, pitch: 0.25, fov: 75 });
+    });
+
+    it("never follows keyframes given to a 360° photo: an item's own keyframes are a video's", () => {
+      const { slide } = spherePhoto(sphereEntry({ initial_yaw: -2 }), EDITOR);
+      editOf(slide).setPath(null, keyframes);
+      for (const t of [0, 0.5, 1]) {
+        slide.frame(t, 0);
+        expect(camera().yaw).toBeCloseTo(-2, 6);
+      }
+      expect(sphereView(slide)).toEqual({ yaw: -2, pitch: 0, fov: 75 });
+    });
+
+    it("counts a flat path as none: a 360° photo's default view, a 360° video's own keyframes", () => {
+      const photo = spherePhoto(sphereEntry({ initial_yaw: 1 }, spherePath), EDITOR).slide;
+      editOf(photo).setPath(path, null);
+      photo.frame(0.5, 0);
+      expect(camera().yaw).toBeCloseTo(1, 6);
+      expect(sphereView(photo)).toEqual({ yaw: 1, pitch: 0, fov: 75 });
+
+      const video = sphereVideo(null, {}, ownPath).slide;
+      editOf(video).setPath(videoPath, keyframes);
+      video.frame(2, 0);
+      expect(camera().yaw).toBeCloseTo(0.5, 6);
+      expect(sphereView(video)).toEqual(interpolateKeyframes(keyframes, 2));
+    });
+
+    it("follows a 360° video's own keyframes given with setPath(), and a path of its own rather than them", () => {
+      const { slide } = sphereVideo(null, { initial_yaw: -2 });
+      const edit = editOf(slide);
+      slide.frame(2, 0);
+      expect(camera().yaw).toBeCloseTo(-2, 6);
+
+      edit.setPath(null, keyframes);
+      slide.frame(2, 0);
+      expect(camera().yaw).toBeCloseTo(0.5, 6);
+      expect(camera().pitch).toBeCloseTo(0.1, 6);
+      expect(camera().fov).toBeCloseTo(70, 9);
+      expect(sphereView(slide)).toEqual(interpolateKeyframes(keyframes, 2));
+
+      edit.setPath(ownPath, keyframes);
+      slide.frame(2, 0);
+      expect(camera().yaw).toBeCloseTo(-0.75, 6);
+      expect(camera().fov).toBeCloseTo(60, 9);
+
+      // Without keyframes of either kind: the item's default view.
+      for (const none of [[], null]) {
+        edit.setPath(null, keyframes);
+        slide.frame(2, 0);
+        edit.setPath(null, none);
+        slide.frame(2, 0);
+        expect(camera().yaw).toBeCloseTo(-2, 6);
+        expect(sphereView(slide)).toEqual({ yaw: -2, pitch: 0, fov: 75 });
+      }
+    });
+
+    it.each<[string, () => { made: Slide; given: Slide }, number[]]>([
+      [
+        "a 360° photo along a path, by fractions of its slide",
+        () => {
+          const made = spherePhoto(sphereEntry({ initial_yaw: 2 }, spherePath)).slide;
+          // Made without a path, it turns by itself until it is given one.
+          const given = spherePhoto(sphereEntry({ initial_yaw: 2 })).slide;
+          editOf(given).setPath(spherePath, null);
+          return { made, given };
+        },
+        [0, 0.25, 0.5, 0.75, 1],
+      ],
+      [
+        "a 360° video along a path of its own, not the item's keyframes",
+        () => {
+          const made = sphereVideo(keyframes, {}, ownPath).slide;
+          const given = sphereVideo(keyframes).slide;
+          editOf(given).setPath(ownPath, keyframes);
+          return { made, given };
+        },
+        [0, 1, 2, 3, 4, 6],
+      ],
+      [
+        "a 360° video along the item's own keyframes",
+        () => {
+          const made = sphereVideo(keyframes).slide;
+          const given = sphereVideo(null).slide;
+          editOf(given).setPath(null, keyframes);
+          return { made, given };
+        },
+        [0, 1, 2, 3, 4, 6],
+      ],
+      [
+        "a 360° video whose path is cleared, back on the item's own keyframes",
+        () => {
+          const made = sphereVideo(keyframes).slide;
+          const given = sphereVideo(null, {}, ownPath).slide;
+          editOf(given).setPath(null, keyframes);
+          return { made, given };
+        },
+        [0, 1, 2, 3, 4, 6],
+      ],
+      [
+        "a 360° photo turning by itself",
+        () => {
+          const made = spherePhoto(sphereEntry({ initial_yaw: 2 })).slide;
+          const given = spherePhoto(sphereEntry({ initial_yaw: 2 }, spherePath)).slide;
+          editOf(given).setPath(null, null);
+          return { made, given };
+        },
+        [0, 0.25, 0.5, 0.75, 1],
+      ],
+      [
+        "a 360° photo with automatic motion off, still on its default view",
+        () => {
+          const settings = { ...GALLERY_SETTINGS, auto_motion: false };
+          const made = spherePhoto(sphereEntry({ initial_yaw: 2 }), { settings }).slide;
+          const given = spherePhoto(sphereEntry({ initial_yaw: 2 }, spherePath), { settings }).slide;
+          editOf(given).setPath(null, null);
+          return { made, given };
+        },
+        [0, 0.25, 0.5, 0.75, 1],
+      ],
+    ])("draws %s alike whether it was made with it or given it", (_name, pair, times) => {
+      const { made, given } = pair();
+      for (const t of times) {
+        made.frame(t, 16);
+        const first = camera();
+        given.frame(t, 16);
+        const second = camera();
+        expect(second.yaw).toBeCloseTo(first.yaw, 9);
+        expect(second.pitch).toBeCloseTo(first.pitch, 9);
+        expect(second.fov).toBeCloseTo(first.fov, 9);
+      }
+    });
+
+    it("turns again from the item's default view once its path is cleared, as a new slide would", () => {
+      const made = spherePhoto(sphereEntry({ initial_yaw: 2 })).slide;
+      const given = spherePhoto(sphereEntry({ initial_yaw: 2 }, spherePath));
+      const edit = editOf(given.slide);
+      // Turning, then looked around until the hold ran out: the turn went on from the view left.
+      edit.setPath(null, null);
+      given.slide.frame(0.2, 16);
+      drag(given.canvas);
+      given.slide.frame(0.4, 7000);
+      edit.setPath(spherePath, null);
+      given.slide.frame(0.5, 16);
+
+      edit.setPath(null, null);
+      for (const t of [0.5, 0.75, 1]) {
+        made.frame(t, 16);
+        const first = camera().yaw;
+        given.slide.frame(t, 16);
+        expect(camera().yaw).toBeCloseTo(first, 9);
+      }
+      expect(camera().yaw).toBeCloseTo(2 - 5 * TEN_DEGREES, 6);
+    });
+
+    it("keeps its one WebGL context, canvas and texture through looks and new paths", () => {
+      const { slide, canvas } = sphereVideo(keyframes);
+      slide.frame(0, 0);
+      const texture = renderedMesh().material.map;
+      const edit = editOf(slide);
+      edit.setPath(ownPath, keyframes);
+      slide.frame(1, 16);
+      edit.look({ kind: "sphere", view: { yaw: 1, pitch: 0, fov: 60 } });
+      slide.frame(1, 0);
+      edit.release();
+      edit.setPath(null, null);
+      slide.frame(2, 16);
+      edit.setPath(null, keyframes);
+      slide.frame(3, 16);
+
+      expect(rendered.peak).toBe(1);
+      expect(rendered.live).toBe(1);
+      expect(rendered.log).toEqual([]);
+      expect([...stage.children]).toEqual([slide.layer]);
+      expect(slide.layer.querySelectorAll("canvas")).toHaveLength(1);
+      expect(slide.layer.querySelector("canvas")).toBe(canvas);
+      expect(renderedMesh().material.map).toBe(texture);
+    });
+
+    it("turns no camera once disposed", () => {
+      const { slide } = spherePhoto(sphereEntry({}, spherePath), EDITOR);
+      slide.frame(0.5, 0);
+      const before = camera();
+      slide.dispose();
+      editOf(slide).look({ kind: "sphere", view: { yaw: 2, pitch: 0.5, fov: 40 } });
+      editOf(slide).setPath(null, null);
+      slide.frame(0.5, 0);
+      expect(camera()).toEqual(before);
     });
   });
 });
