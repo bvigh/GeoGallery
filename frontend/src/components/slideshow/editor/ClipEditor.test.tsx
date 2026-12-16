@@ -1,10 +1,11 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useReducer, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { editorReducer, initialEditor } from "@/lib/slideshowEdit";
 import type { SavedSlideshow } from "@/types";
 import type { Clip } from "./clip";
 import { ClipEditor, type ClipEditorProps } from "./ClipEditor";
+import { CONTROL_BUTTON } from "./controls";
 
 function setup(overrides: Partial<ClipEditorProps> = {}) {
   const props: ClipEditorProps = {
@@ -150,6 +151,22 @@ function EditedClip({ shown }: { shown: boolean }) {
 }
 
 describe("ClipEditor", () => {
+  it("is a group named Clip, without a heading, holding the timeline, the buttons and the fields", () => {
+    const { container, props, rerender } = setup();
+    const group = screen.getByRole("group", { name: "Clip" });
+    expect(group).toBe(container.firstElementChild);
+    // Its Set start and Set end are told from the camera path's by the group's name.
+    expect(within(group).getByRole("button", { name: "Set start" })).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: "Set end" })).toBeInTheDocument();
+    expect(within(group).getAllByRole("slider").map((s) => s.getAttribute("aria-label"))).toEqual(["Playhead", "Clip start", "Clip end"]);
+    expect(within(group).getByLabelText("End (seconds)")).toBeInTheDocument();
+    expect(screen.queryByRole("heading")).toBeNull();
+    expect(screen.queryByText("Clip")).toBeNull();
+    // Before the video's length is known too.
+    rerender(<ClipEditor {...props} length={null} />);
+    expect(screen.getByRole("group", { name: "Clip" })).toHaveTextContent("The video's length is not known yet");
+  });
+
   it("shows the whole video as the clip without one", () => {
     setup();
     const start = screen.getByRole("slider", { name: "Clip start" });
@@ -416,11 +433,303 @@ describe("ClipEditor", () => {
   });
 
   it("gives its controls 44 px targets on touch", () => {
-    setup();
+    const { track } = setup();
     for (const name of ["Play video", "Set start", "Set end", "Play clip", "Clear clip"]) {
       expect(screen.getByRole("button", { name })).toHaveClass("touch:min-h-11", "touch:min-w-11");
     }
     expect(screen.getByRole("slider", { name: "Clip start" })).toHaveClass("touch:w-11");
     expect(screen.getByLabelText("Start (seconds)")).toHaveClass("touch:min-h-11");
+    // The playhead takes no pointer: a finger scrubs on the timeline, 44 px high.
+    expect(track).toHaveClass("touch:h-11");
+  });
+
+  it("draws its buttons as the editor's other small controls", () => {
+    setup();
+    for (const name of ["Play video", "Set start", "Set end", "Play clip", "Clear clip"]) {
+      expect(screen.getByRole("button", { name })).toHaveClass(...CONTROL_BUTTON.split(" "));
+    }
+  });
+
+  describe("the playhead", () => {
+    const playhead = () => screen.getByRole("slider", { name: "Playhead" });
+
+    it("is a slider of the video's time, the line itself, before the two handles", () => {
+      const { container } = setup({ clip: { start: 4, end: 10 }, time: 5 });
+      expect(playhead()).toHaveAttribute("aria-valuemin", "0");
+      expect(playhead()).toHaveAttribute("aria-valuemax", "20");
+      expect(playhead()).toHaveAttribute("aria-valuenow", "5");
+      expect(playhead()).toHaveAttribute("aria-valuetext", "0:05.0");
+      expect(playhead()).toHaveAttribute("aria-orientation", "horizontal");
+      // One tab stop of its own, which Tab reaches before the handles.
+      expect(playhead()).toHaveAttribute("tabindex", "0");
+      expect(screen.getAllByRole("slider").map((s) => s.getAttribute("aria-label"))).toEqual(["Playhead", "Clip start", "Clip end"]);
+      playhead().focus();
+      expect(playhead()).toHaveFocus();
+      // The line, where the video is, in a box wider than it for the focus ring; the pointer goes
+      // through both to the timeline.
+      expect(container.querySelector("[data-playhead]")).toBe(playhead());
+      expect(playhead().style.left).toBe("25%");
+      expect(playhead()).toHaveClass("pointer-events-none", "w-3", "focus-visible:ring-2");
+      expect(playhead().querySelector("span")).toHaveClass("w-0.5", "bg-foreground");
+      expect(playhead().querySelector("span")).toHaveAttribute("aria-hidden", "true");
+    });
+
+    it("gives its values to a tenth, within the video", () => {
+      const { props, rerender } = setup({ length: 12.345, time: 3.37 });
+      expect(playhead()).toHaveAttribute("aria-valuemax", "12.3");
+      expect(playhead()).toHaveAttribute("aria-valuenow", "3.4");
+      expect(playhead()).toHaveAttribute("aria-valuetext", "0:03.4");
+      rerender(<ClipEditor {...props} length={20} time={25} />);
+      expect(playhead()).toHaveAttribute("aria-valuenow", "20");
+      expect(playhead()).toHaveAttribute("aria-valuetext", "0:20.0");
+    });
+
+    it.each([
+      { key: "ArrowLeft", shiftKey: false, to: 4.9 },
+      { key: "ArrowDown", shiftKey: false, to: 4.9 },
+      { key: "ArrowRight", shiftKey: false, to: 5.1 },
+      { key: "ArrowUp", shiftKey: false, to: 5.1 },
+      { key: "ArrowLeft", shiftKey: true, to: 4 },
+      { key: "ArrowDown", shiftKey: true, to: 4 },
+      { key: "ArrowRight", shiftKey: true, to: 6 },
+      { key: "ArrowUp", shiftKey: true, to: 6 },
+    ])("seeks to $to with $key (Shift: $shiftKey), changing no clip", ({ key, shiftKey, to }) => {
+      const { props } = setup({ clip: { start: 4, end: 10 }, time: 5 });
+      expect(fireEvent.keyDown(playhead(), { key, shiftKey })).toBe(false);
+      expect(vi.mocked(props.onSeek).mock.calls).toEqual([[to]]);
+      expect(props.onChange).not.toHaveBeenCalled();
+      expect(props.onTogglePlay).not.toHaveBeenCalled();
+    });
+
+    it("lands on a tenth from a time between two, as a handle does", () => {
+      const { props } = setup({ time: 3.37 });
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(3.5);
+      fireEvent.keyDown(playhead(), { key: "ArrowLeft" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(3.3);
+    });
+
+    it("steps from where a playing video is at the press, not from the render's older time", () => {
+      // A playing video's last timeupdate can be a quarter of a second old: the render says 3 while
+      // the video is at 3.24.
+      let live = 3.24;
+      const { props } = setup({ time: 3, playing: true, currentTime: () => live });
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(3.3);
+      live = 7.06;
+      fireEvent.keyDown(playhead(), { key: "ArrowLeft", shiftKey: true });
+      expect(props.onSeek).toHaveBeenLastCalledWith(6.1);
+      // Within the video, as from the render's time.
+      live = 19.98;
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(20);
+      // A time the video cannot give: the render's.
+      live = Number.NaN;
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(3.1);
+    });
+
+    it("goes to the clip's start and end with Home and End, the video's own ends without a clip", () => {
+      const { props, rerender } = setup({ clip: { start: 4, end: 10 }, time: 5 });
+      const press = (key: string) => {
+        expect(fireEvent.keyDown(playhead(), { key })).toBe(false);
+        return vi.mocked(props.onSeek).mock.lastCall?.[0];
+      };
+      expect(press("Home")).toBe(4);
+      expect(press("End")).toBe(10);
+      // A start alone: the clip runs to the end of the video.
+      rerender(<ClipEditor {...props} clip={{ start: 3, end: null }} />);
+      expect(press("Home")).toBe(3);
+      expect(press("End")).toBe(20);
+      // An end past the video's length: the clip plays to the video's end.
+      rerender(<ClipEditor {...props} clip={{ start: null, end: 30 }} />);
+      expect(press("Home")).toBe(0);
+      expect(press("End")).toBe(20);
+      rerender(<ClipEditor {...props} clip={{ start: null, end: null }} />);
+      expect(press("Home")).toBe(0);
+      expect(press("End")).toBe(20);
+      expect(props.onChange).not.toHaveBeenCalled();
+    });
+
+    it("stays within the video", () => {
+      const { props, rerender } = setup({ time: 0.05 });
+      fireEvent.keyDown(playhead(), { key: "ArrowLeft" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(0);
+      fireEvent.keyDown(playhead(), { key: "ArrowDown", shiftKey: true });
+      expect(props.onSeek).toHaveBeenLastCalledWith(0);
+      rerender(<ClipEditor {...props} time={19.95} />);
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(20);
+      rerender(<ClipEditor {...props} time={19.5} />);
+      fireEvent.keyDown(playhead(), { key: "ArrowUp", shiftKey: true });
+      expect(props.onSeek).toHaveBeenLastCalledWith(20);
+      // To the very end of a video whose length has hundredths, not past it.
+      rerender(<ClipEditor {...props} length={12.345} time={12.3} />);
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(12.345);
+    });
+
+    it("plays and pauses with Space, once for a held key", () => {
+      const { props } = setup({ time: 5 });
+      expect(fireEvent.keyDown(playhead(), { key: " ", code: "Space" })).toBe(false);
+      expect(props.onTogglePlay).toHaveBeenCalledTimes(1);
+      // A held key repeats: the repeats are taken, and toggle nothing.
+      expect(fireEvent.keyDown(playhead(), { key: " ", code: "Space", repeat: true })).toBe(false);
+      expect(fireEvent.keyDown(playhead(), { key: " ", code: "Space", repeat: true })).toBe(false);
+      expect(props.onTogglePlay).toHaveBeenCalledTimes(1);
+      expect(fireEvent.keyDown(playhead(), { key: " ", code: "Space" })).toBe(false);
+      expect(props.onTogglePlay).toHaveBeenCalledTimes(2);
+      // Shift is no modifier here: the editor leaves Space on a slider to the slider, so Shift+Space
+      // left alone would do nothing at all.
+      expect(fireEvent.keyDown(playhead(), { key: " ", code: "Space", shiftKey: true })).toBe(false);
+      expect(props.onTogglePlay).toHaveBeenCalledTimes(3);
+      expect(props.onSeek).not.toHaveBeenCalled();
+    });
+
+    it("keeps its value while the video plays, but for a seek of its own and as it takes the focus", () => {
+      const { props, rerender } = setup({ time: 2 });
+      const says = () => [playhead().getAttribute("aria-valuenow"), playhead().getAttribute("aria-valuetext")];
+      expect(says()).toEqual(["2", "0:02.0"]);
+      // Playing, the video reports its time about four times a second: the line follows it, and the
+      // value a screen reader would read out at each change stays.
+      for (const time of [2, 2.25, 2.5]) rerender(<ClipEditor {...props} time={time} playing />);
+      expect(says()).toEqual(["2", "0:02.0"]);
+      expect(playhead().style.left).toBe("12.5%");
+
+      // Its own key seeks: it says where it went, and stays there as the video plays on.
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(2.6);
+      rerender(<ClipEditor {...props} time={2.6} playing />);
+      rerender(<ClipEditor {...props} time={2.85} playing />);
+      expect(says()).toEqual(["2.6", "0:02.6"]);
+      // A press on the timeline too: 5 s, 50 px into the 200 px timeline of a 20 s video.
+      fireEvent.pointerDown(screen.getByRole("group", { name: "Clip" }).querySelector("[data-clip-track]")!, {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 150,
+      });
+      expect(props.onSeek).toHaveBeenLastCalledWith(5);
+      rerender(<ClipEditor {...props} time={5.25} playing />);
+      expect(says()).toEqual(["5", "0:05.0"]);
+
+      // Tabbed to while the video plays, it says where the video is then, once.
+      act(() => playhead().focus());
+      expect(says()).toEqual(["5.3", "0:05.3"]);
+      rerender(<ClipEditor {...props} time={5.5} playing />);
+      expect(says()).toEqual(["5.3", "0:05.3"]);
+      // Paused, it says the video's time again.
+      rerender(<ClipEditor {...props} time={5.6} playing={false} />);
+      expect(says()).toEqual(["5.6", "0:05.6"]);
+    });
+
+    it("reads a time that is not finite as 0, as the time beside the buttons does, and never seeks to it", () => {
+      const { container, props, rerender } = setup({ time: Number.NaN });
+      expect(playhead()).toHaveAttribute("aria-valuenow", "0");
+      expect(playhead()).toHaveAttribute("aria-valuetext", "0:00.0");
+      expect(playhead().style.left).toBe("0%");
+      expect(container.querySelector("[data-clip-time]")).toHaveTextContent("0:00.0 / 0:20.0");
+      fireEvent.keyDown(playhead(), { key: "ArrowRight" });
+      expect(props.onSeek).toHaveBeenLastCalledWith(0.1);
+      rerender(<ClipEditor {...props} time={Number.POSITIVE_INFINITY} />);
+      expect(playhead()).toHaveAttribute("aria-valuenow", "0");
+      fireEvent.keyDown(playhead(), { key: "ArrowLeft", shiftKey: true });
+      expect(props.onSeek).toHaveBeenLastCalledWith(0);
+      expect(vi.mocked(props.onSeek).mock.calls.flat().every(Number.isFinite)).toBe(true);
+    });
+
+    it("leaves keys with Ctrl, Meta or Alt, and every other key, to the editor", () => {
+      const { props } = setup({ clip: { start: 4, end: 10 }, time: 5 });
+      for (const modifier of ["ctrlKey", "metaKey", "altKey"]) {
+        for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", " "]) {
+          expect(fireEvent.keyDown(playhead(), { key, [modifier]: true })).toBe(true);
+        }
+      }
+      // I and O among them, which the editor's own listener takes for the clip.
+      for (const key of ["i", "o", "m", "Enter", "Escape", "PageUp", "PageDown", "a"]) {
+        expect(fireEvent.keyDown(playhead(), { key })).toBe(true);
+      }
+      expect(props.onSeek).not.toHaveBeenCalled();
+      expect(props.onTogglePlay).not.toHaveBeenCalled();
+      expect(props.onChange).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("scrubbing the timeline", () => {
+    it("seeks where a mouse goes down, moves and lets go, holding the pointer meanwhile", () => {
+      const { props, track } = setup();
+      const capture = vi.fn();
+      track!.setPointerCapture = capture;
+      fireEvent.pointerDown(track!, { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150 });
+      expect(vi.mocked(props.onSeek).mock.calls).toEqual([[5]]);
+      expect(capture).toHaveBeenCalledWith(1);
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 170 });
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 175 });
+      // Past either end of the timeline: that end.
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 400 });
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 20 });
+      fireEvent.pointerUp(track!, { pointerId: 1, pointerType: "mouse", button: 0, buttons: 0, clientX: 180 });
+      expect(vi.mocked(props.onSeek).mock.calls).toEqual([[5], [7], [7.5], [20], [0], [8]]);
+      // Once it is up, a move over the timeline is only a move, a button held or not.
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 120 });
+      fireEvent.pointerUp(track!, { pointerId: 1, pointerType: "mouse", button: 0, buttons: 0, clientX: 120 });
+      expect(props.onSeek).toHaveBeenCalledTimes(6);
+      expect(props.onChange).not.toHaveBeenCalled();
+    });
+
+    it("follows a finger, and no other pointer", () => {
+      const { props, track } = setup();
+      fireEvent.pointerDown(track!, { pointerId: 7, pointerType: "touch", button: 0, clientX: 120 });
+      fireEvent.pointerMove(track!, { pointerId: 8, pointerType: "touch", clientX: 250 });
+      fireEvent.pointerMove(track!, { pointerId: 7, pointerType: "touch", clientX: 140 });
+      // Another finger let go: this one still scrubs.
+      fireEvent.pointerUp(track!, { pointerId: 8, pointerType: "touch", clientX: 250 });
+      fireEvent.pointerMove(track!, { pointerId: 7, pointerType: "touch", clientX: 160 });
+      fireEvent.pointerUp(track!, { pointerId: 7, pointerType: "touch", clientX: 160 });
+      fireEvent.pointerMove(track!, { pointerId: 7, pointerType: "touch", clientX: 190 });
+      expect(vi.mocked(props.onSeek).mock.calls).toEqual([[2], [4], [6], [6]]);
+    });
+
+    it("ends where a cancelled pointer left the video", () => {
+      const { props, track } = setup();
+      fireEvent.pointerDown(track!, { pointerId: 3, pointerType: "pen", button: 0, buttons: 1, clientX: 150 });
+      fireEvent.pointerMove(track!, { pointerId: 3, pointerType: "pen", buttons: 1, clientX: 160 });
+      fireEvent.pointerCancel(track!, { pointerId: 3, pointerType: "pen", clientX: 0 });
+      fireEvent.pointerMove(track!, { pointerId: 3, pointerType: "pen", buttons: 1, clientX: 190 });
+      fireEvent.pointerUp(track!, { pointerId: 3, pointerType: "pen", clientX: 190 });
+      expect(vi.mocked(props.onSeek).mock.calls).toEqual([[5], [6]]);
+    });
+
+    it("takes no other mouse button", () => {
+      const { props, track } = setup();
+      const capture = vi.fn();
+      track!.setPointerCapture = capture;
+      fireEvent.pointerDown(track!, { pointerId: 1, pointerType: "mouse", button: 2, buttons: 2, clientX: 150 });
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 2, clientX: 170 });
+      fireEvent.pointerUp(track!, { pointerId: 1, pointerType: "mouse", button: 2, buttons: 0, clientX: 170 });
+      expect(props.onSeek).not.toHaveBeenCalled();
+      expect(capture).not.toHaveBeenCalled();
+    });
+
+    it("ends when the mouse moves with no button held, its release unheard", () => {
+      const { props, track } = setup();
+      fireEvent.pointerDown(track!, { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150 });
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 0, clientX: 170 });
+      fireEvent.pointerMove(track!, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 190 });
+      expect(vi.mocked(props.onSeek).mock.calls).toEqual([[5]]);
+    });
+
+    it("leaves a handle's drag to the handle, though the timeline never heard its last release", () => {
+      const { props, track } = setup({ clip: { start: 4, end: 10 } });
+      fireEvent.pointerDown(track!, { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 250 });
+      expect(props.onSeek).toHaveBeenLastCalledWith(15);
+      // The end handle dragged to 3 s stops half a second after the start, and the video is shown
+      // there, not where the mouse is.
+      const end = screen.getByRole("slider", { name: "Clip end" });
+      fireEvent.pointerDown(end, { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 200 });
+      fireEvent.pointerMove(end, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 130 });
+      expect(props.onChange).toHaveBeenLastCalledWith({ start: 4, end: 4.5 }, expect.stringMatching(/^clip-end-drag-\d+$/));
+      expect(props.onSeek).toHaveBeenLastCalledWith(4.5);
+    });
   });
 });

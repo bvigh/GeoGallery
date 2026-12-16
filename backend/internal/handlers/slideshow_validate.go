@@ -20,7 +20,7 @@ const (
 	maxSlideshowEntries = 1000
 	// maxSlideshowKeyframes is the most keyframes an entry's camera path has.
 	maxSlideshowKeyframes = 32
-	// maxSlideshowBodyBytes bounds a PUT: 1,000 entries of 32 keyframes each are about 2 MB.
+	// maxSlideshowBodyBytes bounds a PUT: 1,000 entries of 32 keyframes each are about 3.4 MB.
 	maxSlideshowBodyBytes = 4 << 20
 	// maxNewSlideshowBodyBytes bounds a create's {"name", "trip_id"}.
 	maxNewSlideshowBodyBytes = 1 << 14

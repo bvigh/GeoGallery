@@ -22,6 +22,7 @@ import {
   type EditorEntry,
   type EditorState,
 } from "@/lib/slideshowEdit";
+import { entryPathOf } from "@/lib/pathEdit";
 import { cn } from "@/lib/utils";
 import type { SlideshowSettings } from "@/types";
 import { entryLabel, entryLength, hasClip } from "./editorText";
@@ -615,7 +616,9 @@ const StripTile = memo(function StripTile({
                 <Scissors className="h-3 w-3" />
               </span>
             )}
-            {entry.motion !== null && (
+            {/* A path the entry's kind does not take is none: the player ignores it, and a save
+                sends it as null. */}
+            {entryPathOf(entry.item.media_type, entry.motion) !== null && (
               <span title="Own camera path" className="rounded bg-black/65 p-0.5 text-white">
                 <Spline className="h-3 w-3" />
               </span>

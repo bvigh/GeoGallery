@@ -3,7 +3,7 @@
 // slideshow and an editor that scrubs a slide all read a path the same way.
 
 import type { CameraPath, FlatKeyframe, OrientationKeyframe, SphereKeyframe } from "@/types";
-import { clampPan, fitRect } from "@/lib/zoom";
+import { clampPan, fitRect, isZoomed } from "@/lib/zoom";
 import type { Size, ZoomState } from "@/lib/zoom";
 
 // A flat picture's view: the point of the picture at the centre of the screen, as fractions of
@@ -11,6 +11,10 @@ import type { Size, ZoomState } from "@/lib/zoom";
 export interface FlatView { x: number; y: number; zoom: number }
 // A sphere's view: yaw and pitch in radians, fov in degrees across the viewport's shorter side.
 export interface SphereAngles { yaw: number; pitch: number; fov: number }
+// A view of either kind, as a keyframe of that kind stores it (the slideshow editor's stage).
+export type StageView =
+  | { readonly kind: "flat"; readonly view: FlatView }
+  | { readonly kind: "sphere"; readonly view: SphereAngles };
 
 export const MIN_FLAT_ZOOM = 1;
 export const MAX_FLAT_ZOOM = 16;
@@ -23,10 +27,24 @@ export const LOOK_BLEND_MS = 1000; // then the path takes over across this
 // A flat picture at rest: all of it, centred.
 export const STILL_FLAT: Readonly<FlatView> = Object.freeze({ x: 0.5, y: 0.5, zoom: 1 });
 
+// The shorter signed arc from a to b, within -π..π: -π for an exact half turn either way.
+function shorterArc(a: number, b: number): number {
+  return ((b - a) % (2 * Math.PI) + 3 * Math.PI) % (2 * Math.PI) - Math.PI;
+}
+
 // a + the shorter signed arc from a to b, times t. Radians.
 export function lerpAngle(a: number, b: number, t: number): number {
-  const delta = ((b - a) % (2 * Math.PI) + 3 * Math.PI) % (2 * Math.PI) - Math.PI;
-  return a + delta * t;
+  return a + shorterArc(a, b) * t;
+}
+
+// Pitch is linear: a + (b - a) * t. It lives within ±π/2, where the shorter arc is the straight
+// line except between the two poles, where lerpAngle (a difference of exactly π) would go the
+// long way round, through the back. Where the two agree the arc's own arithmetic is kept, as
+// floating point rounds it: stored keyframes were made against the views it gave, to the bit.
+function lerpPitch(a: number, b: number, t: number): number {
+  const line = b - a;
+  const arc = shorterArc(a, b);
+  return a + (Math.abs(arc - line) < Math.PI ? arc : line) * t;
 }
 
 // Slow at both ends, for the blend from a view the user chose back onto a path. x is not clamped.
@@ -83,12 +101,13 @@ function setFlat(out: FlatView | undefined, x: number, y: number, zoom: number):
 }
 
 const holdAngles = (k: SphereAngles, out: SphereAngles | undefined) => setAngles(out, k.yaw, k.pitch, k.fov);
-// Yaw and pitch along the shorter arc, so a turn across ±π does not go the long way round.
+// Yaw along the shorter arc, so a turn across ±π does not go the long way round. Pitch is linear
+// (lerpPitch): a path from one pole to the other passes the horizon, not the back of the sphere.
 const mixAngles = (a: SphereAngles, b: SphereAngles, alpha: number, out: SphereAngles | undefined) =>
   setAngles(
     out,
     lerpAngle(a.yaw, b.yaw, alpha),
-    lerpAngle(a.pitch, b.pitch, alpha),
+    lerpPitch(a.pitch, b.pitch, alpha),
     a.fov + (b.fov - a.fov) * alpha,
   );
 
@@ -107,9 +126,9 @@ const storedTime = (k: OrientationKeyframe) => k.time;
 const pathTime = (k: { t: number }) => k.t;
 
 // The stored keyframes of a 360° video, by `time` in seconds. null for an empty list, and for a
-// NaN (see valueAt). The first keyframe before it, the last after it; yaw and pitch along the
-// shorter arc, fov linear. Writes into `out` and returns it when given; else returns a new
-// object. Never clamps.
+// NaN (see valueAt). The first keyframe before it, the last after it; yaw along the shorter arc,
+// pitch and fov linear. Writes into `out` and returns it when given; else returns a new object.
+// Never clamps.
 export function interpolateKeyframes(
   kfs: readonly OrientationKeyframe[],
   t: number,
@@ -186,6 +205,35 @@ export function flatTransform(view: Readonly<FlatView>, natural: Size | null, vi
     viewport,
     content,
   );
+}
+
+// The view whose transform is `state`: flatTransform the other way round, for a picture the
+// author zoomed and dragged on the editor's stage. The zoom is kept within
+// MIN_FLAT_ZOOM..MAX_FLAT_ZOOM and the centre within the picture (0..1). A transform from
+// flatTransform gives back its view wherever the clamp left the view as it was; an axis it
+// centred, where the zoomed picture is smaller than the screen, gives 0.5. A scale that counts as
+// fitted (zoom.ts's isZoomed: at most 1.001, the float noise of a pinch back to 1), a screen of
+// no size, or any number that is not finite gives the still view. A picture of no size counts as
+// one whose size is not known yet, as fitRect and flatTransform take it. A new object on every
+// call, never STILL_FLAT.
+export function flatViewOf(state: ZoomState, natural: Size | null, viewport: Size): FlatView {
+  const numbers = [state.scale, state.x, state.y, viewport.width, viewport.height];
+  if (natural) numbers.push(natural.width, natural.height);
+  const content = fitRect(natural, viewport);
+  if (
+    !numbers.every(Number.isFinite) ||
+    !isZoomed(state) ||
+    !(viewport.width > 0 && viewport.height > 0 && content.width > 0 && content.height > 0)
+  ) {
+    return { ...STILL_FLAT };
+  }
+  const centre = (view: number, offset: number, start: number, size: number) =>
+    Math.min(1, Math.max(0, ((view / 2 - offset) / state.scale - start) / size));
+  return {
+    x: centre(viewport.width, state.x, content.x, content.width),
+    y: centre(viewport.height, state.y, content.y, content.height),
+    zoom: Math.min(MAX_FLAT_ZOOM, Math.max(MIN_FLAT_ZOOM, state.scale)),
+  };
 }
 
 // Where the automatic motion zooms to, in turn: the middle, then a little towards each corner.

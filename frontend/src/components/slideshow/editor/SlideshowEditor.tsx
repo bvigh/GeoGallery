@@ -6,6 +6,7 @@ import { SlideshowPlayer } from "@/components/slideshow/SlideshowPlayer";
 import { keyBelongsToDialog } from "@/lib/dialogKeys";
 import { keepTabInside } from "@/lib/focusTrap";
 import { useCloseOnBack } from "@/lib/history";
+import { entryPathOf } from "@/lib/pathEdit";
 import {
   activeEntry,
   activeIndex,
@@ -27,7 +28,15 @@ import {
 } from "@/lib/slideshowEdit";
 import { browserTimeZone } from "@/lib/time";
 import { listenVideoKeys } from "@/lib/videoKeys";
-import type { MediaTile, SavedSlideshow, SlideshowEntry, SlideshowItemDetails, SlideshowSaveResult, SlideshowSettings } from "@/types";
+import type {
+  CameraPath,
+  MediaTile,
+  SavedSlideshow,
+  SlideshowEntry,
+  SlideshowItemDetails,
+  SlideshowSaveResult,
+  SlideshowSettings,
+} from "@/types";
 import { AddItemsDialog } from "./AddItemsDialog";
 import type { Clip } from "./clip";
 import { EditorHeader } from "./EditorHeader";
@@ -38,14 +47,19 @@ import {
   CONFLICT_DETAIL,
   droppedNotice,
   NO_ENTRIES,
+  pathSummary,
+  pathUndone,
   RELOAD_FAILED,
   showSummary,
   UNSAVED_CONFIRM,
 } from "./editorText";
 import { EntryPanel, SettingsSection } from "./EntryPanel";
 import { EntryStrip } from "./EntryStrip";
+import type { PathStage } from "./pathStage";
+import { PREVIEW_COLUMN } from "./stage";
 import { TILE_URL_FRESH_MS } from "./strip";
 import { SAVE_GONE, useAutosave } from "./useAutosave";
+import { useItemKeyframes } from "./useItemKeyframes";
 
 // The editor of a saved slideshow (#103; docs/slideshow.md, Step 2, "The editor"): a fullscreen
 // view at z-[1000] over its host. The props are the contract its hosts (SlideshowView) build
@@ -112,7 +126,8 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
   // The back gesture took the view's history entry, and the close it asked for is still deciding
   // (a save to wait for, a question to answer). Kept open, the editor gets a new entry.
   const [entryTaken, setEntryTaken] = useState(false);
-  // What the screen reader hears of what the editor did by itself: a save that dropped entries.
+  // What the screen reader hears of what the editor did by itself (a save that dropped entries), and
+  // of what a camera path change, its undo or its redo did.
   const [announcement, setAnnouncement] = useState("");
   const [failedTiles, setFailedTiles] = useState<ReadonlySet<string>>(new Set());
 
@@ -153,6 +168,46 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
   const active = activeEntry(state);
   const selected = useMemo(() => selectedEntries(state), [state]);
   const playerOpen = player !== null;
+  // The item on the stage's own keyframes, which a 360° video entry without a path of its own
+  // follows: the stage draws it along them, and the Keyframes section lists them.
+  const itemKeyframes = useItemKeyframes(active?.item ?? null);
+  // The stage of the entry on show, for the Keyframes section's Go to and Update; null while there
+  // is none (no entry, the player open over the editor).
+  const [pathStage, setPathStage] = useState<PathStage | null>(null);
+
+  // A sentence for the status line. The same one twice in a row is read again: a no-break space
+  // makes it another text, where a plain one would be collapsed away and the line would not change.
+  const announce = useCallback((text: string) => setAnnouncement((prev) => (prev === text ? `${text}\u00a0` : text)), []);
+
+  // The very array a camera path control gives: the Keyframes section finds where its focus goes
+  // after an action by identity.
+  const onMotion = useCallback((key: string, motion: CameraPath | null) => dispatch({ type: "setMotion", key, motion }), []);
+
+  // The latest state and keyframes, for undo and redo, which ask the reducer where they lead.
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const itemKeyframesRef = useRef(itemKeyframes);
+  itemKeyframesRef.current = itemKeyframes;
+
+  // Undo and redo, by the header's buttons and by the keys. A step that changes the camera path of
+  // the entry on the stage says so, with the path it leaves: a path is changed through buttons
+  // whose result a screen reader user hears, and an undo of one would otherwise change the stage
+  // and the keyframe list without a word. Other steps stay silent.
+  const undoRedo = useCallback(
+    (redo: boolean) => {
+      const action = { type: redo ? "redo" : "undo" } as const;
+      const before = stateRef.current;
+      const after = editorReducer(before, action);
+      if (after === before) return;
+      dispatch(action);
+      const was = activeEntry(before);
+      const now = activeEntry(after);
+      if (!was || !now || was.key !== now.key || was.motion === now.motion) return;
+      const length = entryPathOf(now.item.media_type, now.motion)?.length ?? null;
+      announce(pathUndone(redo, pathSummary(now, length, after.doc.settings, itemKeyframesRef.current)));
+    },
+    [announce],
+  );
 
   // ── Opening and closing ────────────────────────────────────────────────────
 
@@ -227,12 +282,12 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
       const letter = e.key.toLowerCase();
       if (ctrl && !e.altKey && letter === "z") {
         e.preventDefault();
-        dispatch({ type: e.shiftKey ? "redo" : "undo" });
+        undoRedo(e.shiftKey);
         return;
       }
       if (ctrl && !e.altKey && !e.shiftKey && letter === "y") {
         e.preventDefault();
-        dispatch({ type: "redo" });
+        undoRedo(true);
         return;
       }
       if (ctrl || e.altKey) return;
@@ -246,7 +301,7 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [undoRedo]);
 
   // The key listenVideoKeys asks about, which it does not pass: noted by a capture listener added
   // before its own, so it runs first.
@@ -393,8 +448,8 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
         onRetry={autosave.retry}
         canUndo={canUndo(state)}
         canRedo={canRedo(state)}
-        onUndo={() => dispatch({ type: "undo" })}
-        onRedo={() => dispatch({ type: "redo" })}
+        onUndo={() => undoRedo(false)}
+        onRedo={() => undoRedo(true)}
         canPlay={entries.length > 0}
         onPlay={() => openPlayer(0)}
         settingsOpen={settingsOpen}
@@ -435,7 +490,7 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
 
       {/* One scrolling column on a phone (held either way); the stage beside the panel from sm on. */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto sm:flex-row sm:overflow-clip-safe short:flex-col short:overflow-y-auto">
-        <section aria-label="Preview" className="flex shrink-0 flex-col bg-black sm:min-h-0 sm:flex-1 sm:shrink short:flex-none">
+        <section aria-label="Preview" className={PREVIEW_COLUMN}>
           <EditorStage
             entry={active}
             hidden={playerOpen}
@@ -444,6 +499,11 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
             onClip={onClip}
             timeZone={zone}
             emptyText={NO_ENTRIES}
+            settings={doc.settings}
+            itemKeyframes={itemKeyframes}
+            onPathStage={setPathStage}
+            onMotion={onMotion}
+            announce={announce}
           />
         </section>
         <aside
@@ -451,7 +511,18 @@ export function SlideshowEditor({ initial, url, currentUserId, onClose, onSaved 
           className="shrink-0 space-y-4 p-3 sm:w-80 sm:overflow-y-auto sm:border-l short:w-auto short:overflow-visible short:border-l-0"
         >
           {settingsOpen && <SettingsSection id={settingsId} name={doc.name} settings={doc.settings} dispatch={dispatch} />}
-          <EntryPanel selected={selected} settings={doc.settings} dispatch={dispatch} timeZone={zone} />
+          <EntryPanel
+            selected={selected}
+            settings={doc.settings}
+            dispatch={dispatch}
+            timeZone={zone}
+            active={active}
+            activePosition={index + 1}
+            // Only the active entry's: a stage of the entry before it, not yet gone, is none.
+            pathStage={pathStage?.entryKey === active?.key ? pathStage : null}
+            itemKeyframes={itemKeyframes}
+            announce={announce}
+          />
         </aside>
       </div>
 

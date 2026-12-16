@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import { restoreLayout, stubStripLayout } from "@/components/slideshow/editor/editorTestUtils";
 import { withVideoSound } from "@/components/viewer/viewerTestUtils";
+import { flatTransform, flatViewAt } from "@/lib/cameraPath";
 import { BACK_DEPTH_KEY } from "@/lib/history";
-import type { SavedSlideshow, SavedSlideshowEntry, SlideshowSaveInput, SlideshowSaveResult } from "@/types";
+import { toTransform } from "@/lib/zoom";
+import type { FlatKeyframe, SavedSlideshow, SavedSlideshowEntry, SlideshowSaveInput, SlideshowSaveResult } from "@/types";
 import { catchMedia, settle, showClock, stubImages } from "./slideshowTestUtils";
 import { SlideshowView, type SlideshowViewProps } from "./SlideshowView";
 
@@ -156,10 +158,12 @@ const strip = () => screen.getByRole("listbox", { name: "Entries" });
 const option = (n: number) => strip().querySelector<HTMLElement>(`[data-index="${n - 1}"]`)!;
 
 describe("SlideshowView with the editor and the player", () => {
+  let clock: ReturnType<typeof showClock>;
+
   beforeEach(() => {
     vi.clearAllMocks();
     window.history.replaceState(null, "", "/albums");
-    showClock();
+    clock = showClock();
     catchMedia();
     stubImages();
     stubStripLayout(400);
@@ -256,6 +260,33 @@ describe("SlideshowView with the editor and the player", () => {
     // And now Escape is the editor's again.
     fireEvent.keyDown(document.body, { key: "Escape" });
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  // The stage draws an entry's camera path through the show's own slide (#104): the show starts it
+  // from the very view the stage shows at the path's start.
+  it("plays an entry's path from the view the editor's stage shows at its start", async () => {
+    const path: FlatKeyframe[] = [
+      { t: 0, x: 0.3, y: 0.4, zoom: 2 },
+      { t: 1, x: 0.7, y: 0.6, zoom: 3 },
+    ];
+    mockApi.getSlideshow.mockResolvedValue(saved({ entries: [{ ...entry("m1", 1), motion: path }, entry("m2", 2), entry("m3", 3)] }));
+    mount();
+    await settle();
+    await settleHistory();
+    await clock.frame();
+    // Every element is 400 × 104 here (stubStripLayout): the stage's frame and the show's stage
+    // alike, and the photo 4000 × 3000 (stubImages).
+    const atStart = toTransform(flatTransform(flatViewAt(path, 0)!, { width: 4000, height: 3000 }, { width: 400, height: 104 }));
+    const preview = screen.getByRole("region", { name: "Preview" });
+    expect(preview.querySelector<HTMLElement>('[aria-roledescription="camera view"] img')!.style.transform).toBe(atStart);
+
+    fireEvent.click(within(screen.getByRole("toolbar", { name: "Entries" })).getByRole("button", { name: "Play from here" }));
+    await settle();
+    await settleHistory();
+    await clock.frame();
+    const player = playerDialog()!;
+    expect(within(player).getByText("1 / 3")).toBeInTheDocument();
+    expect(player.querySelector<HTMLElement>('[data-slide="0"] img')!.style.transform).toBe(atStart);
   });
 
   it("saves the author's changes and tells the host", async () => {
