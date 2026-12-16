@@ -22,16 +22,17 @@ import {
   type SphereAngles,
 } from "@/lib/cameraPath";
 import { slideMotion, slideValueText, type SlideMotion } from "@/lib/slideshow";
-import { toTransform, type Size } from "@/lib/zoom";
+import { layoutFactor, placement, type Placement, type Size } from "@/lib/zoom";
 import type { Prepared, Slide, SlideContext, SlideEdit } from "./contracts";
 
 type FlatMotion = Extract<SlideMotion, { kind: "flat" }>;
 type SphereMotion = Extract<SlideMotion, { kind: "sphere" }>;
 
 // Laid out as ZoomableImage lays its picture out, which is what flatTransform's arithmetic
-// assumes: the element fills the stage and object-fit centres the picture in it. Pointers pass
-// through to the stage, which takes the show's taps and swipes.
-const FLAT_MEDIA_CLASS = "pointer-events-none absolute inset-0 h-full w-full select-none object-contain";
+// assumes: the element fills the stage and object-fit centres the picture in it. A zoomed photo is
+// laid out larger still (layoutFactor), which Tailwind's max-width for images would undo. Pointers
+// pass through to the stage, which takes the show's taps and swipes.
+const FLAT_MEDIA_CLASS = "pointer-events-none absolute inset-0 h-full w-full max-w-none select-none object-contain";
 
 // Appends the slide's layer to the stage at full opacity, with nothing drawn yet: the caller puts
 // it at a time with frame() before the browser paints. "webgl": the device gave no WebGL context
@@ -73,13 +74,11 @@ function flatSlide(stage: HTMLElement, layer: HTMLDivElement, prepared: Prepared
   // here, the ones an earlier slide may have left included.
   el.className = FLAT_MEDIA_CLASS;
   el.style.transformOrigin = "0 0";
-  // A moving video gets a compositor layer of its own; a photo never does. With will-change, Chromium
-  // rasters an <img> in tiles at a scale it keeps for a while and scales the tiles as it moves, and
-  // on some GPUs (an integrated Intel GPU on Linux at a fractional display scale) the joins between
-  // them showed as thin dark lines across the photo. Without it the photo is rastered again at every
-  // frame's scale, as sharp as a still <img>; measured headless, that cost raster time and dropped
-  // no frame on a GPU (docs/slideshow.md, Step 1). A video is drawn as one picture, with no tiles to
-  // show.
+  // A moving video gets a compositor layer of its own; a photo never does. Without one the photo is
+  // rastered again at every frame's scale, as sharp as a still <img>; measured headless, that cost
+  // raster time and dropped no frame on a GPU (docs/slideshow.md, Step 1). On a layer of its own it
+  // could not be laid out larger than the stage (layoutFactor), and a photo with an HDR gain map
+  // would show lines.
   const setWillChange = () => {
     el.style.willChange = prepared.kind === "video" && path !== null && path.length >= 2 ? "transform" : "";
   };
@@ -89,8 +88,8 @@ function flatSlide(stage: HTMLElement, layer: HTMLDivElement, prepared: Prepared
   const view: FlatView = { ...STILL_FLAT };
   const viewport: Size = { width: 0, height: 0 };
   const natural: Size = { width: 0, height: 0 };
-  // The transform this slide wrote last. A still writes one, however many frames it is drawn for.
-  let written: string | null = null;
+  // What this slide wrote last. A still writes once, however many frames it is drawn for.
+  let written: Placement | null = null;
   // A view the editor holds, drawn in place of the path until playing time (a frame with
   // lookDtMs > 0), endLook(), release() or a new path ends it. Unlike a 360° look it never blends
   // back. The show never sets one.
@@ -133,10 +132,14 @@ function flatSlide(stage: HTMLElement, layer: HTMLDivElement, prepared: Prepared
       // paused or not.
       viewport.width = stage.clientWidth;
       viewport.height = stage.clientHeight;
-      const transform = toTransform(flatTransform(at, naturalSize(prepared, natural), viewport));
-      if (transform === written) return;
-      el.style.transform = transform;
-      written = transform;
+      const state = flatTransform(at, naturalSize(prepared, natural), viewport);
+      // A video is drawn as one picture, so it stays as large as the stage.
+      const next = placement(state, prepared.kind === "image" ? layoutFactor(state.scale) : 1);
+      if (next.size === written?.size && next.transform === written.transform) return;
+      el.style.width = next.size;
+      el.style.height = next.size;
+      el.style.transform = next.transform;
+      written = next;
     },
     endLook() {
       look = null;

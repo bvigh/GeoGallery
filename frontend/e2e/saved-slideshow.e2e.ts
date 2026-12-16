@@ -179,6 +179,15 @@ test("alice makes a slideshow in an album and reorders it; bob, a member, plays 
     // 0.3, to a pixel or two. Across, the picture was narrower than the frame for the first two
     // turns, and centred, so x only says which way the view moved.
     expect(motion[1].y + (0.3 - 0.5) / motion[1].zoom, "the picture's point under the cursor").toBeCloseTo(0.3, 2);
+    // Shown at that zoom, and laid out larger than it is shown: Chromium draws lines across a photo
+    // with an HDR gain map that its transform enlarges. The page's base styles hold an <img> to its
+    // box's width, which would undo the larger layout, and only a browser can tell.
+    const drawn = await picture.evaluate((img: HTMLElement) => ({
+      laidOut: img.offsetWidth / img.parentElement!.offsetWidth,
+      shown: img.getBoundingClientRect().width / img.parentElement!.getBoundingClientRect().width,
+    }));
+    expect(drawn.laidOut, "the photo's layout, in frame widths").toBeCloseTo(4, 2);
+    expect(drawn.shown, "the photo on screen, in frame widths").toBeCloseTo(motion[1].zoom, 2);
     // The entry's tile says so, and nothing is left unsaved.
     await expect(tiles.nth(1)).toHaveAttribute("aria-label", /^2: photo, .*own camera path$/);
     await expect(editor.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();

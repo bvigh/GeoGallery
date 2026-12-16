@@ -6,6 +6,7 @@ import * as THREE from "three";
 import { ApiError, api } from "@/api/client";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import {
+  drawnTransform,
   fakeGL,
   pointer,
   rendered,
@@ -263,7 +264,7 @@ function yaw(): number {
   return new THREE.Euler().setFromQuaternion(rendered.camera.quaternion, "YXZ").y;
 }
 
-// Where a photo of the stubbed size is put for a view of a path.
+// Where a photo of the stubbed size is drawn for a view of a path (drawnTransform).
 function transformAt(path: readonly FlatKeyframe[], t: number): string {
   const view = flatViewAt(path, t);
   if (!view) throw new Error("no view");
@@ -338,11 +339,11 @@ describe("SlideshowPlayer", () => {
         { t: 1, x: 0.5, y: 0.5, zoom: 4 },
       ];
       await open([photo("a", { duration_s: 10, motion: path }), photo("b")]);
-      expect(pictureOf(0)!.style.transform).toBe(transformAt(path, 0));
+      expect(drawnTransform(pictureOf(0)!)).toBe(transformAt(path, 0));
       await clock.advance(5000);
       // Half way through ten seconds, not at the end of the usual five.
       expect(counter()).toBe("1 / 2");
-      expect(pictureOf(0)!.style.transform).toBe(transformAt(path, 0.5));
+      expect(drawnTransform(pictureOf(0)!)).toBe(transformAt(path, 0.5));
       await clock.advance(4900);
       expect(counter()).toBe("1 / 2");
       await clock.advance(100);
@@ -499,7 +500,7 @@ describe("SlideshowPlayer", () => {
     it("stops a photo's clock, its motion and the progress bar, and goes on from there", async () => {
       await open(photos("a", "b"));
       await clock.advance(1000);
-      const transform = pictureOf(0)!.style.transform;
+      const transform = drawnTransform(pictureOf(0)!);
       const filled = fill().style.transform;
       // A fifth of the way along its slow zoom.
       expect(transform).toBe(transformAt(autoFlatPath(0), 0.2));
@@ -507,7 +508,7 @@ describe("SlideshowPlayer", () => {
 
       pressSpace();
       await clock.advance(10_000);
-      expect(pictureOf(0)!.style.transform).toBe(transform);
+      expect(drawnTransform(pictureOf(0)!)).toBe(transform);
       expect(fill().style.transform).toBe(filled);
       expect(counter()).toBe("1 / 2");
 
@@ -767,9 +768,9 @@ describe("SlideshowPlayer", () => {
       expect(root()).toHaveAttribute("data-paused", "user");
       expect(root()).toHaveAttribute("data-phase", "running");
       const first = transformAt(autoFlatPath(1), 0);
-      expect(pictureOf(1)!.style.transform).toBe(first);
+      expect(drawnTransform(pictureOf(1)!)).toBe(first);
       await clock.advance(10_000);
-      expect(pictureOf(1)!.style.transform).toBe(first);
+      expect(drawnTransform(pictureOf(1)!)).toBe(first);
       expect(counter()).toBe("2 / 3");
 
       pressSpace();
@@ -1014,11 +1015,11 @@ describe("SlideshowPlayer", () => {
 
     it("keeps a photo still", async () => {
       await open(photos("a", "b"));
-      expect(pictureOf(0)!.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(pictureOf(0)!)).toBe(IDENTITY);
       await clock.advance(2500);
-      expect(pictureOf(0)!.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(pictureOf(0)!)).toBe(IDENTITY);
       await clock.advance(2400);
-      expect(pictureOf(0)!.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(pictureOf(0)!)).toBe(IDENTITY);
     });
 
     it("cuts from slide to slide", async () => {
@@ -1054,10 +1055,10 @@ describe("SlideshowPlayer", () => {
         { t: 1, x: 0.5, y: 0.5, zoom: 4 },
       ];
       await open([photo("a", { motion: path }), photo("b")]);
-      expect(pictureOf(0)!.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(pictureOf(0)!)).toBe(IDENTITY);
       await clock.advance(2500);
-      expect(pictureOf(0)!.style.transform).toBe(transformAt(path, 0.5));
-      expect(pictureOf(0)!.style.transform).not.toBe(IDENTITY);
+      expect(drawnTransform(pictureOf(0)!)).toBe(transformAt(path, 0.5));
+      expect(drawnTransform(pictureOf(0)!)).not.toBe(IDENTITY);
     });
   });
 
@@ -2190,7 +2191,7 @@ describe("SlideshowPlayer", () => {
       expect(before.isConnected).toBe(false);
       expect(onStage()).toEqual([0]);
       expect(layer(0)).not.toBe(before);
-      expect(pictureOf(0)!.style.transform).toBe(transformAt(autoFlatPath(0), 0));
+      expect(drawnTransform(pictureOf(0)!)).toBe(transformAt(autoFlatPath(0), 0));
 
       await clock.advance(4900);
       expect(root()).toHaveAttribute("data-phase", "running");

@@ -4,6 +4,7 @@ import { act } from "@testing-library/react";
 import { vi } from "vitest";
 import type * as THREE from "three";
 import { VideoSoundContext } from "@/lib/videoSound";
+import { toTransform } from "@/lib/zoom";
 
 // jsdom has no media playback. Like a real element, `paused` follows play and pause; load does
 // nothing (jsdom's own only logs that it is not implemented). Undo with vi.restoreAllMocks() or
@@ -26,6 +27,17 @@ export function withVideoSound(startMuted: boolean) {
   return function VideoSoundWrapper({ children }: { children: ReactNode }) {
     return createElement(VideoSoundContext.Provider, { value: { startMuted, report: () => {} } }, children);
   };
+}
+
+// Where a zoomed or moved picture is drawn, as the transform it would have at its box's own size. A
+// zoomed photo is laid out larger and scaled back down (zoom.ts's placement), so its own transform
+// does not say. The factors are powers of two, so the numbers come back exactly.
+export function drawnTransform(el: HTMLElement): string {
+  const { width, height, transform } = el.style;
+  const m = /^translate\((\S+)px, (\S+)px\) scale\((\S+)\)$/.exec(transform);
+  if (!m || width !== height || !/^\d+%$/.test(width)) throw new Error(`not a placed picture: "${el.style.cssText}"`);
+  const factor = parseFloat(width) / 100;
+  return toTransform({ x: Number(m[1]), y: Number(m[2]), scale: Number(m[3]) * factor });
 }
 
 // What the fake renderer last drew with, and the renderer's lifecycle calls in order. live: the

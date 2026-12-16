@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DOUBLE_TAP_SCALE,
   IDENTITY,
   MAX_MAX_SCALE,
   MIN_MAX_SCALE,
@@ -12,9 +13,11 @@ import {
   fitRect,
   isInsideImage,
   isZoomed,
+  layoutFactor,
   maxScale,
   midpoint,
   pinch,
+  placement,
   swipeDirection,
   toTransform,
   wheelZoomFactor,
@@ -253,5 +256,50 @@ describe("swipeDirection", () => {
 describe("toTransform", () => {
   it("translates, then scales", () => {
     expect(toTransform({ scale: 2, x: -10, y: 5.5 })).toBe("translate(-10px, 5.5px) scale(2)");
+  });
+});
+
+describe("layoutFactor", () => {
+  it.each([
+    [1, 1],
+    [1.0001, 2],
+    [1.12, 2],
+    [2, 2],
+    [2.0001, 4],
+    [DOUBLE_TAP_SCALE, 4],
+    [4, 4],
+    [7.9, 8],
+    [16, 16],
+    [MAX_MAX_SCALE, 32],
+    // Never smaller than its box.
+    [0.5, 1],
+  ])("lays a photo shown at %s times its fit out at %s times its box", (scale, factor) => {
+    expect(layoutFactor(scale)).toBe(factor);
+  });
+});
+
+describe("placement", () => {
+  it("fills the box and leaves the rest to the transform, as a picture that is not enlarged needs", () => {
+    expect(placement({ scale: 2.5, x: -300, y: -225 })).toEqual({
+      size: "100%",
+      transform: "translate(-300px, -225px) scale(2.5)",
+    });
+  });
+
+  it("puts a larger layout in the same place: the scale divided, the pan as it was", () => {
+    expect(placement({ scale: 2.5, x: -300, y: -225 }, 4)).toEqual({
+      size: "400%",
+      transform: "translate(-300px, -225px) scale(0.625)",
+    });
+  });
+
+  it("never enlarges a photo by its transform, and loses nothing of its scale", () => {
+    for (let scale = 1; scale <= MAX_MAX_SCALE; scale += 0.37) {
+      const factor = layoutFactor(scale);
+      const own = Number(/scale\((.+)\)$/.exec(placement({ scale, x: 0, y: 0 }, factor).transform)![1]);
+      expect(own).toBeLessThanOrEqual(1);
+      expect(own).toBeGreaterThan(scale === 1 ? 0 : 0.5);
+      expect(own * factor).toBe(scale);
+    }
   });
 });
