@@ -494,6 +494,7 @@ type routeHandlers struct {
 	clockRules *handlers.CameraClockRuleHandler
 	settings   *handlers.SettingsHandler
 	slideshows *handlers.SlideshowHandler
+	subtitles  *handlers.SubtitleHandler
 }
 
 func serve() {
@@ -546,6 +547,7 @@ func serve() {
 		clockRules: handlers.NewCameraClockRuleHandler(pool),
 		settings:   handlers.NewSettingsHandler(pool, cameraZone(cfg)),
 		slideshows: handlers.NewSlideshowHandler(pool, s3Client),
+		subtitles:  handlers.NewSubtitleHandler(pool),
 	}
 
 	// Tiles and previews (#98) are made in the background, one item at a time. Without the tools
@@ -596,6 +598,12 @@ func newRouter(cop *http.CrossOriginProtection, authH *auth.Auth, h routeHandler
 			r.Patch("/media/{id}/view-settings", h.media.UpdateViewSettings)
 			r.Get("/media/{id}/keyframes", h.media.GetKeyframes)
 			r.Put("/media/{id}/keyframes", h.media.ReplaceKeyframes)
+			// Subtitles are the owner's addition to their video, as keyframes are: a track deleted or
+			// replaced can be uploaded again, so tokens may use these.
+			r.Get("/media/{id}/subtitles", h.subtitles.List)
+			r.Get("/media/{id}/subtitles/{language}", h.subtitles.Get)
+			r.Put("/media/{id}/subtitles/{language}", h.subtitles.Put)
+			r.Delete("/media/{id}/subtitles/{language}", h.subtitles.Delete)
 
 			r.Get("/trips", h.trips.List)
 			r.Patch("/trips/{id}", h.trips.Update)

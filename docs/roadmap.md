@@ -143,6 +143,8 @@ Each needs a design note before it can be estimated.
 | #53 | Help choose the best photo among near-duplicates (#99's vectors could group them) |
 | #54 | Face recognition (parked: biometric data) |
 
+Subtitles that a video's owner uploads are built, without an issue of their own: a SubRip or WebVTT file per language on any flat or 360° video, shown in the galleries, on the Map page, in slideshows and in a challenge's results. What #52 adds to that is making them from a video's sound. Its worker can store a transcript as one more such track.
+
 ## Dependencies
 
 - URL state (#31) → challenge links (#39, built), share links (#43) → challenges for people without an account. It did not absorb #17: a tab switch opens a new page entry, so the last viewed trip or album is kept in `sessionStorage` instead.

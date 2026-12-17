@@ -29,6 +29,7 @@ import type {
   SlideshowSaveInput,
   SlideshowSaveResult,
   SlideshowSummary,
+  SubtitleTrack,
   TakenAtZone,
   UploadResponse,
   UserSettings,
@@ -41,7 +42,7 @@ export type AlbumMediaSelection = { mediaIds: string[] } | { tripId: string };
 const BASE = "/api";
 
 export class ApiError extends Error {
-  // reason: the plain-text body of a 400 or 409 from a route whose reasons are written for the user, else null.
+  // reason: the plain-text body of a 400, 409 or 413 from a route whose reasons are written for the user, else null.
   constructor(message: string, public status: number, public reason: string | null = null) {
     super(message);
     this.name = "ApiError";
@@ -204,6 +205,32 @@ async function updateViewSettings(
 
 async function replaceKeyframes(id: string, keyframes: OrientationKeyframe[]): Promise<void> {
   await request(`/media/${id}/keyframes`, jsonInit("PUT", keyframes));
+}
+
+// The video's subtitle tracks, by language; [] for an item that has none or is not readable.
+async function listSubtitles(id: string, signal?: AbortSignal): Promise<SubtitleTrack[]> {
+  return (await getCancellable<SubtitleTrack[] | null>(`/media/${id}/subtitles`, signal)) ?? [];
+}
+
+// A track as a WebVTT file, for a <track>. The version is there for the browser: the URL of a track
+// that was replaced is another one, so the players load it again.
+function subtitlesUrl(id: string, track: SubtitleTrack): string {
+  return `${BASE}${withQuery(`/media/${id}/subtitles/${track.language}`, { v: track.updated_at })}`;
+}
+
+// Stores a SubRip or WebVTT file as the own video's track in this language, in place of the one it
+// had. A refused file's reason (400, 413) goes into ApiError.reason.
+async function putSubtitles(id: string, language: string, file: File): Promise<SubtitleTrack> {
+  const path = `/media/${id}/subtitles/${language}`;
+  const res = await request(path, { method: "PUT", body: file });
+  if (!res.ok) {
+    throw new ApiError(`PUT ${path} failed: ${res.status}`, res.status, await refusalReason(res, [400, 413]));
+  }
+  return res.json();
+}
+
+function deleteSubtitles(id: string, language: string): Promise<void> {
+  return del(`/media/${id}/subtitles/${language}`);
 }
 
 async function updateLocation(id: string, lat: number, lng: number): Promise<void> {
@@ -581,6 +608,10 @@ export const api = {
   getKeyframes,
   updateViewSettings,
   replaceKeyframes,
+  listSubtitles,
+  subtitlesUrl,
+  putSubtitles,
+  deleteSubtitles,
   updateLocation,
   me,
   logout,

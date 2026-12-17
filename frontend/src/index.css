@@ -135,6 +135,16 @@
   }
 }
 
+/* The app draws a video's subtitles itself (components/viewer/Subtitles), so the browser's drawing of
+   the same cues is hidden, but for native full screen, where the attribute comes off. Not
+   display: none: ::cue takes no such property. */
+video[data-app-subtitles]::cue {
+  visibility: hidden;
+  opacity: 0;
+  color: transparent;
+  background: transparent;
+}
+
 /* The slideshow's "Loading…" comes in with this after a delay
    (animate-[slideshow-appear_0.2s_0.4s_both]), so a slide that is ready in a moment never
    flashes it. */

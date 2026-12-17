@@ -1,13 +1,16 @@
 import { useEffect, useRef, type RefObject, type SyntheticEvent } from "react";
 import { keyBelongsToDialog } from "@/lib/dialogKeys";
 
-// Space and M in the full-size video players: the gallery, the Map page's view, the Game round, a
+// Space, M and C in the full-size video players: the gallery, the Map page's view, the Game round, a
 // challenge round's item full size and Video360. The slideshow takes them the same way, for the
 // show's own pause and mute.
 
+// A key without an action stays with the page: C is the subtitles' alone (components/viewer/Subtitles),
+// and only while the video has some.
 export interface VideoKeyActions {
-  togglePlayback: () => void;
-  toggleMute: () => void;
+  togglePlayback?: () => void;
+  toggleMute?: () => void;
+  cycleSubtitles?: () => void;
 }
 
 // Keys go to a field being filled in. A range slider takes no text, so a seek bar that was just
@@ -18,8 +21,16 @@ function isTyping(target: EventTarget | null): boolean {
   return target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target.isContentEditable;
 }
 
-// Space plays or pauses and M mutes, through whatever getActions returns. With null (no video on
-// screen) the keys stay with the page. Returns the cleanup.
+// The action of a key, null for a key the player does not take.
+function actionFor(e: KeyboardEvent, actions: VideoKeyActions): (() => void) | null {
+  if (e.code === "Space") return actions.togglePlayback ?? null;
+  if (e.key === "m" || e.key === "M") return actions.toggleMute ?? null;
+  if (e.key === "c" || e.key === "C") return actions.cycleSubtitles ?? null;
+  return null;
+}
+
+// Space plays or pauses, M mutes and C changes the subtitles, through whatever getActions returns.
+// With null (no video on screen) the keys stay with the page. Returns the cleanup.
 //
 // A capture listener that also stops the event: with focus on a <video controls>, Chromium's own
 // controls toggle on Space even after a bubble listener on window called preventDefault, so the
@@ -32,18 +43,18 @@ export function listenVideoKeys(getActions: () => VideoKeyActions | null): () =>
   // A Space keydown was taken, and its keyup is still to come.
   let spaceTaken = false;
 
-  // The actions for a key that is the player's, null for one that stays with the page.
-  function actionsFor(e: KeyboardEvent): VideoKeyActions | null {
+  // What a key does that is the player's, null for one that stays with the page.
+  function taken(e: KeyboardEvent): (() => void) | null {
     if (e.ctrlKey || e.metaKey || e.altKey) return null;
     if (isTyping(e.target) || keyBelongsToDialog(e)) return null;
-    return getActions();
+    const actions = getActions();
+    return actions && actionFor(e, actions);
   }
 
   function onKey(e: KeyboardEvent) {
     const space = e.code === "Space";
-    if (!space && e.key !== "m" && e.key !== "M") return;
-    const actions = actionsFor(e);
-    if (!actions) {
+    const action = taken(e);
+    if (!action) {
       // A new press that stays with the page: its keyup is the page's as well. Without this, a
       // keyup that never came (the window lost the focus with the key down) would cost a later
       // press, on a checkbox or a dialog's button, its keyup.
@@ -54,9 +65,7 @@ export function listenVideoKeys(getActions: () => VideoKeyActions | null): () =>
     e.stopPropagation();
     if (space) spaceTaken = true;
     // A held key repeats, and each repeat would toggle again.
-    if (e.repeat) return;
-    if (space) actions.togglePlayback();
-    else actions.toggleMute();
+    if (!e.repeat) action();
   }
 
   // Only cancelled, never stopped: nothing acts on a keyup but the browser's own click.

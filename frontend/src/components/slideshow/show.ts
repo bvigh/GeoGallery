@@ -92,7 +92,7 @@ export function createShow(options: ShowEngineOptions): ShowEngine {
   function notify() {
     if (state === notified) return;
     notified = state;
-    options.onState(state);
+    options.onState(state, cur?.video ?? null);
   }
 
   // The only way the state changes. A change has one effect on the stage; an effect may apply

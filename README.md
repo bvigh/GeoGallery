@@ -10,6 +10,7 @@ A map-based media gallery and GeoGuessr-like game for reviewing trip photos, vid
 - Game challenges: five fixed rounds drawn from media every chosen player can already see (filtered by album, date and more, and spread over different places and times), one guess each, with a high-score table and a map of everyone's guesses
 - Filter media by date range, trip, and media type on both the map and game pages
 - 360° photo and video support with per-media default view and keyframe settings
+- Subtitles on flat and 360° videos: the owner uploads a SubRip (`.srt`) or WebVTT (`.vtt`) file per language, and everyone who can open the video sees them
 - Invite-only accounts via any OIDC provider (Logto, Keycloak, Auth0, …), with social login configured in the provider
 - Personal API tokens for scripts
 
@@ -179,6 +180,10 @@ Every route except those marked *public* needs a session cookie or an API token 
 | `PATCH` | `/api/media/{id}/view-settings` | user | Set 360° default view (`initial_yaw`, `initial_pitch`, `initial_fov`) |
 | `GET` | `/api/media/{id}/keyframes` | user | Get video orientation keyframes |
 | `PUT` | `/api/media/{id}/keyframes` | user | Replace all keyframes for a video |
+| `GET` | `/api/media/{id}/subtitles` | user | List a video's subtitle tracks, one per language |
+| `GET` | `/api/media/{id}/subtitles/{language}` | user | Get one track as a WebVTT file |
+| `PUT` | `/api/media/{id}/subtitles/{language}` | user | Add or replace a track of your own video; the body is a SubRip or WebVTT file (at most 2 MB), the language a tag such as `en` or `pt-BR` |
+| `DELETE` | `/api/media/{id}/subtitles/{language}` | user | Delete a track |
 | `DELETE` | `/api/media/{id}` | session | Delete a media item from DB and object storage |
 | `GET` | `/api/trips` | user | List trips |
 | `PATCH` | `/api/trips/{id}` | user | Edit a trip `{"name"?, "start_date"?, "end_date"?}` (at least one); marks it user-edited |

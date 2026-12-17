@@ -1277,4 +1277,67 @@ describe("api client", () => {
       await expect(api.deleteSlideshow("s1")).rejects.toMatchObject({ status: 403, message: "DELETE /slideshows/s1 failed: 403" });
     });
   });
+
+  describe("subtitles", () => {
+    const track = { language: "pt-BR", cues: 512, updated_at: "2026-12-17T08:30:00.5Z" };
+    const file = new File(["WEBVTT"], "clip.pt-BR.vtt");
+
+    it("listSubtitles() reads the video's tracks, with the abort signal", async () => {
+      const { signal } = new AbortController();
+      fetchMock.mockResolvedValue(response(200, [track]));
+      await expect(api.listSubtitles("m1", signal)).resolves.toEqual([track]);
+      expect(fetchMock).toHaveBeenCalledWith("/api/media/m1/subtitles", { signal });
+      fetchMock.mockResolvedValue(response(200, null));
+      await expect(api.listSubtitles("m1")).resolves.toEqual([]);
+    });
+
+    it("subtitlesUrl() is another one for each version of a track", () => {
+      expect(api.subtitlesUrl("m1", track)).toBe("/api/media/m1/subtitles/pt-BR?v=2026-12-17T08%3A30%3A00.5Z");
+    });
+
+    it("putSubtitles() sends the file as it is", async () => {
+      fetchMock.mockResolvedValue(response(200, track));
+      await expect(api.putSubtitles("m1", "pt-BR", file)).resolves.toEqual(track);
+      expect(fetchMock).toHaveBeenCalledWith("/api/media/m1/subtitles/pt-BR", { method: "PUT", body: file });
+    });
+
+    it.each([
+      { status: 400, reason: "This file holds no subtitles. It must be a SubRip (.srt) or WebVTT (.vtt) file." },
+      { status: 413, reason: "A subtitle file can be at most 2 MB." },
+    ])("putSubtitles() carries the reason of a $status", async ({ status, reason }) => {
+      fetchMock.mockResolvedValue({ ...response(status), text: async () => reason + "\n" });
+      await expect(api.putSubtitles("m1", "en", file)).rejects.toMatchObject({
+        status,
+        reason,
+        message: `PUT /media/m1/subtitles/en failed: ${status}`,
+      });
+    });
+
+    it("putSubtitles() has no reason for other failures", async () => {
+      const text = vi.fn(async () => "not found");
+      for (const status of [404, 500, 502]) {
+        fetchMock.mockResolvedValue({ ...response(status), text });
+        await expect(api.putSubtitles("m1", "en", file)).rejects.toMatchObject({ status, reason: null });
+      }
+      expect(text).not.toHaveBeenCalled();
+    });
+
+    it("deleteSubtitles() accepts a 204 and rejects with the status of a refusal", async () => {
+      fetchMock.mockResolvedValue({ status: 204, ok: true, json: async () => { throw new Error("no body"); } });
+      await expect(api.deleteSubtitles("m1", "en")).resolves.toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledWith("/api/media/m1/subtitles/en", { method: "DELETE" });
+      fetchMock.mockResolvedValue(response(404));
+      await expect(api.deleteSubtitles("m1", "en")).rejects.toMatchObject({ status: 404 });
+    });
+
+    it.each([
+      { name: "listSubtitles()", call: () => api.listSubtitles("m1") },
+      { name: "putSubtitles()", call: () => api.putSubtitles("m1", "en", file) },
+      { name: "deleteSubtitles()", call: () => api.deleteSubtitles("m1", "en") },
+    ])("$name redirects to login on 401", async ({ call }) => {
+      fetchMock.mockResolvedValue(response(401));
+      await expect(call()).rejects.toMatchObject({ status: 401 });
+      expect(assign).toHaveBeenCalledWith("/api/auth/login?return_to=" + encodeURIComponent("/trips?x=1"));
+    });
+  });
 });

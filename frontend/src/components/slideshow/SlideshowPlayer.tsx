@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import type { MiniMapSize } from "@/components/map/MiniMapOverlay";
 import { createTapDetector } from "@/components/viewer/gestures";
+import { Subtitles } from "@/components/viewer/Subtitles";
 import { usePlaybackFlash } from "@/components/viewer/usePlaybackFlash";
 import { keyBelongsToDialog } from "@/lib/dialogKeys";
 import { isTextField, keepTabInside } from "@/lib/focusTrap";
@@ -18,6 +20,7 @@ import {
   type ShowState,
   type UserShowEvent,
 } from "@/lib/slideshow";
+import { buttonLabel, cycleSubtitles, useSubtitles } from "@/lib/subtitles";
 import { browserTimeZone } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { listenVideoKeys } from "@/lib/videoKeys";
@@ -47,6 +50,22 @@ export interface SlideshowPlayerProps {
   // slideshowRoute). Left out, the entry keeps the URL of what is under the show (a gallery's).
   url?: string | null;
 }
+
+// Where a video's subtitles are drawn: above the bar's band (two rows high on a phone), and clear of
+// the map in the corner: above it while there is no room beside it, then beside it. The numbers are
+// the map's place (SlideshowMap) and sizes (MiniMapOverlay's BOX_SIZE). Nothing moves when the bar
+// hides or the pointer enlarges the map for a moment.
+const SUBTITLE_PLACE: Record<MiniMapSize | "none", string> = {
+  none: "bottom-[6.5rem] sm:bottom-16 short:bottom-16",
+  // The "Map" pill.
+  hidden: "bottom-[9.75rem] sm:bottom-16 sm:px-24 short:bottom-16",
+  small:
+    "bottom-[calc(7rem+max(30vw,8.5rem))] sm:bottom-[16.5rem] lg:bottom-16 lg:pr-[19.5rem] xl:pl-[19.5rem] " +
+    "short:bottom-16 short:pl-2 short:pr-[calc(52vh+1.5rem)]",
+  large:
+    "bottom-[calc(7rem+55vh)] sm:bottom-[28.5rem] lg:bottom-16 lg:pr-[37.5rem] " +
+    "short:bottom-16 short:pr-[calc(min(36rem,60vw)+1.5rem)]",
+};
 
 // Whether the viewer asked their system for less motion.
 function prefersReducedMotion(): boolean {
@@ -106,6 +125,9 @@ export function SlideshowPlayer({
   // One slide has been loading for WAKE_LOADING_MS.
   const [loadingLong, setLoadingLong] = useState(false);
   const [flash, showFlash] = usePlaybackFlash();
+  // The video of the entry on show, while it is on the stage.
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null);
+  const [mapSize, setMapSize] = useState<MiniMapSize>("small");
 
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -119,6 +141,9 @@ export function SlideshowPlayer({
   const [touch] = useState(() => ({ tap: createTapDetector(), down: new Set<number>(), gesture: null as Gesture | null }));
 
   const entry: SlideshowEntry | undefined = show.entries[state.index];
+  const subtitles = useSubtitles(entry?.item.media_type.startsWith("video") ? entry.item.id : null);
+  const subtitlesOffered = useRef(false);
+  if (subtitles.tracks.length > 0) subtitlesOffered.current = true;
   const label = (index: number) => slideLabel(show.entries, index, currentUserId, zone);
 
   // ── The viewer's actions ───────────────────────────────────────────────────
@@ -173,6 +198,14 @@ export function SlideshowPlayer({
   const handlers = {
     togglePlayback: () => togglePause(true),
     toggleMute: () => void send({ type: "toggleMute" }),
+    // Undefined on an entry without: C then stays with the page.
+    cycleSubtitles:
+      subtitles.tracks.length > 0
+        ? () => {
+            wake();
+            cycleSubtitles(subtitles);
+          }
+        : undefined,
     step: (delta: 1 | -1) => go({ type: "step", delta }),
     wake,
     toggleFullscreen,
@@ -208,10 +241,11 @@ export function SlideshowPlayer({
       startIndex: show.startIndex,
       startMuted: show.startMuted,
       reducedMotion: show.reducedMotion,
-      onState(next) {
+      onState(next, onStage) {
         const before = shown;
         shown = next;
         setState(next);
+        setVideo(onStage);
         if (next.phase === "ended" && before?.phase !== "ended") setAnnouncement(SHOW_ENDED);
         else if (next.paused === "blocked" && before?.paused !== "blocked") setAnnouncement(PRESS_PLAY);
       },
@@ -240,12 +274,13 @@ export function SlideshowPlayer({
 
   // ── Keys ───────────────────────────────────────────────────────────────────
 
-  // The one place the show takes Space and M, as every full-size player takes them.
+  // The one place the show takes Space, M and C, as every full-size player takes them.
   useEffect(
     () =>
       listenVideoKeys(() => ({
         togglePlayback: () => handlersRef.current.togglePlayback(),
         toggleMute: () => handlersRef.current.toggleMute(),
+        cycleSubtitles: handlersRef.current.cycleSubtitles,
       })),
     [],
   );
@@ -360,6 +395,8 @@ export function SlideshowPlayer({
   const barHidden = isPlaying(state) && state.phase === "running" && !state.buffering && !barAwake;
 
   const index = state.index;
+  // SlideshowMap shows none without a located entry.
+  const hasMap = useMemo(() => show.entries.some(({ item }) => item.lat !== null && item.lng !== null), [show]);
   const info = useMemo(
     () => (entry ? slideInfo(entry.item, currentUserId, zone) : null),
     [entry, currentUserId, zone],
@@ -394,12 +431,22 @@ export function SlideshowPlayer({
         hidden={barHidden}
         infoShown={infoShown}
         fullscreen={fullscreen}
+        subtitles={
+          subtitlesOffered.current
+            ? {
+                label: buttonLabel(subtitles),
+                on: subtitles.language !== null,
+                available: subtitles.tracks.length > 0,
+              }
+            : null
+        }
         valueText={valueText}
         fillRef={fillRef}
         onTogglePause={() => togglePause(false)}
         onStep={handlers.step}
         onJump={(to) => go({ type: "jump", index: to })}
         onToggleMute={handlers.toggleMute}
+        onCycleSubtitles={() => handlers.cycleSubtitles?.()}
         onToggleInfo={() => setInfoShown((shown) => !shown)}
         onToggleFullscreen={toggleFullscreen}
         onClose={close}
@@ -427,6 +474,15 @@ export function SlideshowPlayer({
         </div>
       )}
 
+      {/* In the layer of the bar and the map, and between them in the DOM: over the bar's fading dark,
+          and under the map a mouse has enlarged. */}
+      <Subtitles
+        video={video}
+        subtitles={subtitles}
+        keys={false}
+        className={cn("z-[900]", SUBTITLE_PLACE[hasMap ? mapSize : "none"])}
+      />
+
       {entry && (
         <SlideshowOverlays
           state={state}
@@ -443,6 +499,7 @@ export function SlideshowPlayer({
         trailFrom={state.trailFrom}
         trail={show.settings.trail}
         animate={!show.reducedMotion}
+        onSizeChange={setMapSize}
       />
 
       <p role="status" aria-live="polite" className="sr-only">

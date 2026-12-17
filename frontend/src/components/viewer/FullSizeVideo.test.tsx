@@ -1,8 +1,17 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createRef } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { api } from "@/api/client";
+import { chooseSubtitles } from "@/lib/subtitles";
 import { VideoSoundContext } from "@/lib/videoSound";
 import { FullSizeVideo } from "./FullSizeVideo";
+import { fakeCue, stubTextTracks, textTrack, trackModes } from "./viewerTestUtils";
+
+vi.mock("@/api/client", () => ({
+  api: { listSubtitles: vi.fn(), subtitlesUrl: (id: string, t: { language: string }) => `/${id}/${t.language}` },
+}));
+
+const listSubtitles = api.listSubtitles as unknown as Mock;
 
 const URL = "https://s3.example/clip";
 
@@ -51,5 +60,58 @@ describe("FullSizeVideo", () => {
     expect(video).toHaveClass("h-full");
     fireEvent.play(video);
     expect(onPlay).toHaveBeenCalledOnce();
+  });
+
+  describe("with subtitles", () => {
+    let stub: ReturnType<typeof stubTextTracks>;
+
+    beforeEach(() => {
+      stub = stubTextTracks();
+      listSubtitles.mockReset().mockResolvedValue([
+        { language: "en", cues: 1, updated_at: "v1" },
+        { language: "hu", cues: 1, updated_at: "v1" },
+      ]);
+    });
+
+    afterEach(() => {
+      cleanup();
+      act(() => chooseSubtitles(undefined));
+      stub.restore();
+    });
+
+    async function renderVideo(props: Partial<React.ComponentProps<typeof FullSizeVideo>> = {}) {
+      const ref = createRef<HTMLVideoElement>();
+      const view = render(<FullSizeVideo ref={ref} src={URL} controls {...props} />);
+      await act(async () => {});
+      return { ...view, video: ref.current! };
+    }
+
+    it("shows those of the item it is given, as the browser's captions menu would", async () => {
+      const { video } = await renderVideo({ subtitlesOf: "m1", subtitleClassName: "bottom-16" });
+      expect(listSubtitles).toHaveBeenCalledExactlyOnceWith("m1", expect.any(AbortSignal));
+      expect(trackModes(video)).toBe("en:showing hu:disabled");
+      act(() => textTrack(video, "en").due(fakeCue("Hello")));
+      expect(screen.getByTestId("subtitles")).toHaveTextContent("Hello");
+      expect(screen.getByTestId("subtitles")).toHaveClass("bottom-16");
+      fireEvent.keyDown(document.body, { key: "c" });
+      expect(trackModes(video)).toBe("en:disabled hu:showing");
+    });
+
+    it("draws them in the host's slot, and leaves C to a view over it", async () => {
+      const slot = document.body.appendChild(document.createElement("div"));
+      const { video } = await renderVideo({ subtitlesOf: "m1", subtitleSlot: slot, subtitleKeys: false });
+      act(() => textTrack(video, "en").due(fakeCue("Hello")));
+      expect(slot).toHaveTextContent("Hello");
+      fireEvent.keyDown(document.body, { key: "c" });
+      expect(trackModes(video)).toBe("en:showing hu:disabled");
+      slot.remove();
+    });
+
+    it("asks for none without an item, as in a Game round: what is said could give the place away", async () => {
+      const { video } = await renderVideo();
+      expect(listSubtitles).not.toHaveBeenCalled();
+      expect(video.querySelectorAll("track")).toHaveLength(0);
+      expect(screen.queryByTestId("subtitles")).not.toBeInTheDocument();
+    });
   });
 });

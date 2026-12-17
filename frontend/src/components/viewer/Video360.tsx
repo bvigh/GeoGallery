@@ -3,10 +3,12 @@ import * as THREE from "three";
 import { Pause, Play, Volume2, VolumeX } from "lucide-react";
 import type { OrientationKeyframe } from "@/types";
 import { easeInOutCubic, interpolateKeyframes, LOOK_BLEND_MS, LOOK_HOLD_MS } from "@/lib/cameraPath";
+import { useSubtitles } from "@/lib/subtitles";
 import { videoDecodeFailed } from "@/lib/video";
 import { listenVideoKeys } from "@/lib/videoKeys";
 import { startVideo, useVideosStartMuted } from "@/lib/videoSound";
 import { PlaybackFlash } from "./PlaybackFlash";
+import { Subtitles, SubtitlesButton } from "./Subtitles";
 import VideoDecodeNotice from "./VideoDecodeNotice";
 import ViewerHeader from "./ViewerHeader";
 import { createTapDetector } from "./gestures";
@@ -45,6 +47,15 @@ interface Props {
    * usually goes. Read as each url starts.
    */
   autoPlay?: boolean;
+  /**
+   * The item whose subtitles it shows, over the picture and not in the sphere, so they stay in
+   * sight however the view turns. Left out, it shows none, as in a Game round, where what is said
+   * could give the place away.
+   */
+  subtitlesOf?: string;
+  /** See Subtitles: where they are drawn (over the bottom of the picture when left out), and whether C changes them. */
+  subtitleSlot?: HTMLElement | null;
+  subtitleKeys?: boolean;
 }
 
 function fmt(s: number) {
@@ -73,6 +84,9 @@ export default function Video360({
   controlRef,
   tapToPlay = true,
   autoPlay = true,
+  subtitlesOf,
+  subtitleSlot,
+  subtitleKeys,
 }: Props) {
   const yaw = initialYaw ?? 0;
   const pitch = initialPitch ?? 0;
@@ -89,6 +103,9 @@ export default function Video360({
   useEffect(() => { startMutedRef.current = startMuted; }, [startMuted]);
   const mountRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  // The same element, for what is drawn over it.
+  const [element, setElement] = useState<HTMLVideoElement | null>(null);
+  const subtitles = useSubtitles(subtitlesOf ?? null);
   const [playing, setPlaying] = useState(autoPlay);
   const [muted, setMuted] = useState(startMuted);
   const [currentTime, setCurrentTime] = useState(0);
@@ -161,6 +178,7 @@ export default function Video360({
     const view = created;
 
     videoRef.current = video;
+    setElement(video);
     video.crossOrigin = "anonymous";
     video.src = url;
     video.loop = true;
@@ -308,6 +326,7 @@ export default function Video360({
       video.pause();
       video.src = "";
       videoRef.current = null;
+      setElement(null);
       view.dispose();
     };
   }, [url, yaw, pitch, fov, captureRef, captureTimeRef, controlRef, showFlash, toggleMute]);
@@ -354,6 +373,7 @@ export default function Video360({
         className="h-4 min-w-0 flex-1 cursor-pointer accent-white touch:h-11"
       />
       <span className="w-9 shrink-0 text-right text-xs tabular-nums">{fmt(duration)}</span>
+      {subtitles.tracks.length > 0 && <SubtitlesButton subtitles={subtitles} className={iconButton} />}
     </div>
   );
 
@@ -365,6 +385,7 @@ export default function Video360({
     <div className="relative min-h-0 flex-1">
       <div ref={mountRef} className="absolute inset-0 overflow-hidden outline-none" tabIndex={-1} />
       <PlaybackFlash flash={flash} />
+      <Subtitles video={element} subtitles={subtitles} slot={subtitleSlot} keys={subtitleKeys} />
       {notice}
     </div>
   );

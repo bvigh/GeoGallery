@@ -21,6 +21,8 @@ vi.mock("@/api/client", async (importOriginal) => {
       get: vi.fn(),
       post: vi.fn(),
       getKeyframes: vi.fn(),
+      // A round being played must never ask for these.
+      listSubtitles: vi.fn(),
       listAlbums: vi.fn(),
       listChallenges: vi.fn(),
       listUsers: vi.fn(),
@@ -61,7 +63,11 @@ vi.mock("@/components/game/NewChallengeDialog", () => ({
   },
 }));
 vi.mock("@/components/viewer/Panorama360", () => ({ default: () => null }));
-vi.mock("@/components/viewer/Video360", () => ({ default: () => null }));
+vi.mock("@/components/viewer/Video360", () => ({
+  default: ({ subtitlesOf }: { subtitlesOf?: string }) => (
+    <div data-testid="video360" data-subtitles-of={subtitlesOf} />
+  ),
+}));
 
 type MapClick = (e: { latlng: { lat: number; lng: number } }) => void;
 // The guess map's click handler, so a test can place a guess.
@@ -120,6 +126,7 @@ const mockApi = api as unknown as Record<
   | "get"
   | "post"
   | "getKeyframes"
+  | "listSubtitles"
   | "listAlbums"
   | "listChallenges"
   | "listUsers"
@@ -444,6 +451,24 @@ describe("GamePage", () => {
         expect(play).not.toHaveBeenCalled();
       }
     );
+
+    // What is said in it, and in which language, could give the place away.
+    it("asks for no subtitles on a flat round, and leaves C alone", async () => {
+      stubMediaPlayback();
+      const video = await startVideoRound();
+      expect(mockApi.listSubtitles).not.toHaveBeenCalled();
+      expect(video.querySelector("track")).toBeNull();
+      expect(screen.queryByTestId("subtitles")).not.toBeInTheDocument();
+      expect(fireEvent.keyDown(document.body, { key: "c", code: "KeyC" })).toBe(true);
+    });
+
+    it("gives the 360° viewer no item to ask subtitles for", async () => {
+      mockApi.get.mockImplementation(roundOf("video_360"));
+      renderPage();
+      await userEvent.click(screen.getByRole("button", { name: "Start Round" }));
+      expect(await screen.findByTestId("video360")).not.toHaveAttribute("data-subtitles-of");
+      expect(mockApi.listSubtitles).not.toHaveBeenCalled();
+    });
 
     it("leaves Space and M to the date field", async () => {
       const { play } = stubMediaPlayback();

@@ -21,6 +21,7 @@ import { ZoomableImage } from "@/components/viewer/ZoomableImage";
 import { EditViewModal } from "@/components/viewer/EditViewModal";
 import { EvidenceView } from "@/components/evidence/EvidenceView";
 import { EditTimeModal } from "@/components/EditTimeModal";
+import { SubtitlesDialog } from "@/components/SubtitlesDialog";
 import { timeSavedMessage } from "@/lib/timeEdit";
 
 // A row as the reloaded list has it, so the card cannot contradict the map and the evidence view.
@@ -124,6 +125,7 @@ function FullscreenOverlay({
         initialPitch={item.initial_pitch}
         initialFov={item.initial_fov}
         keyframes={item.keyframes}
+        subtitlesOf={item.id}
       />
     );
   }
@@ -164,6 +166,8 @@ function FullscreenOverlay({
             controls
             autoPlay
             className="max-h-[90vh] supports-[height:100dvh]:max-h-[90dvh] max-w-[90vw] rounded object-contain outline-none"
+            subtitlesOf={item.id}
+            subtitleClassName="bottom-16"
             {...videoCheck.handlers}
             {...videoKeys}
           />
@@ -240,6 +244,7 @@ export function MapPage({ active = true }: { active?: boolean }) {
   const [editingView, setEditingView] = useState(false);
   const [editingLocation, setEditingLocation] = useState(false);
   const [editingTime, setEditingTime] = useState(false);
+  const [editingSubtitles, setEditingSubtitles] = useState(false);
   // Said on the card of the item whose time change's follow-up failed.
   const [timeNotice, setTimeNotice] = useState<{ id: string; text: string } | null>(null);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
@@ -603,6 +608,15 @@ export function MapPage({ active = true }: { active?: boolean }) {
               </button>
             )}
 
+            {isOwn && (selected.media_type === "video" || selected.media_type === "video_360") && (
+              <button
+                className={`mt-1 w-full rounded border border-border px-2 py-1 text-xs hover:bg-muted ${touchRow}`}
+                onClick={() => setEditingSubtitles(true)}
+              >
+                Subtitles…
+              </button>
+            )}
+
             {timeNotice?.id === selected.id && (
               <p role="status" className="mt-1 text-xs text-amber-700 dark:text-amber-500">
                 {timeNotice.text}
@@ -720,6 +734,11 @@ export function MapPage({ active = true }: { active?: boolean }) {
         item={selected}
         onClose={() => setEditingTime(false)}
         onSaved={(result) => selected && handleTimeSaved(selected.id, result)}
+      />
+      <SubtitlesDialog
+        open={editingSubtitles && isOwn}
+        item={selected}
+        onClose={() => setEditingSubtitles(false)}
       />
 
       {editingView && selected && mediaUrl && isOwn && (

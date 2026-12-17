@@ -48,6 +48,14 @@ export interface OrientationKeyframe {
   fov: number;    // degrees (30–100)
 }
 
+// One language's subtitles of a video, at most one track per language. language is a canonical BCP 47
+// tag (en, pt-BR, zh-Hant); cues counts the subtitles; updated_at changes when the track is replaced.
+export interface SubtitleTrack {
+  language: string;
+  cues: number;
+  updated_at: string;
+}
+
 export interface Trip {
   id: string;
   name: string;

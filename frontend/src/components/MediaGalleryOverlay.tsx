@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { flushSync } from "react-dom";
 import {
   CalendarClock,
+  Captions,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -31,6 +32,7 @@ import { GoToDate, PositionField } from "@/components/GalleryJump";
 import { EvidenceView } from "@/components/evidence/EvidenceView";
 import { ShiftTimesDialog } from "@/components/ShiftTimesDialog";
 import { SlideshowPlayer } from "@/components/slideshow/SlideshowPlayer";
+import { SubtitlesDialog } from "@/components/SubtitlesDialog";
 import { EditViewModal } from "@/components/viewer/EditViewModal";
 import { GalleryMapController } from "@/components/map/GalleryMapController";
 import { CURRENT_MARKER_ICON, markerColor } from "@/components/map/galleryMarkers";
@@ -247,10 +249,10 @@ export function MediaGalleryOverlay({
   const [busyIds, setBusyIds] = useState<string[]>([]);
   // Set once an item was dropped, so only emptying the list by hand closes the gallery.
   const dropped = useRef(false);
-  // The open editor (location, capture time, or the 360° default view and keyframes) and its item.
+  // The open editor (location, capture time, subtitles, or the 360° default view and keyframes) and its item.
   // Tied to the item, so a change of item under the editor (a removal finishing) closes it instead
   // of showing the next one with the old values, and coming back to the item does not reopen it.
-  const [editing, setEditing] = useState<{ id: string; kind: "location" | "time" | "view" } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; kind: "location" | "time" | "subtitles" | "view" } | null>(null);
   // The shift dialog: the gallery's items, by camera.
   const [shiftOpen, setShiftOpen] = useState(false);
   // What a time change said: the shift's result, or that its follow-up failed. Until the user
@@ -262,6 +264,8 @@ export function MediaGalleryOverlay({
   // A later setItems (keyframes arriving, a refresh) leaves it alone, so it cannot restart the show.
   const [slideshow, setSlideshow] = useState<{ entries: SlideshowEntry[]; startIndex: number } | null>(null);
   const showOpen = slideshow !== null;
+  // Where the player on screen draws its subtitles: above the label and the map.
+  const [subtitleSlot, setSubtitleSlot] = useState<HTMLDivElement | null>(null);
   // The size chosen with the map's buttons; it outlives the map, which unmounts while loading.
   const [mapSize, setMapSize] = useState<MiniMapSize>("small");
   const urlCache = useRef<Map<string, string>>(new Map());
@@ -622,6 +626,7 @@ export function MediaGalleryOverlay({
   const editorOpen = editing !== null && editing.id === currentItem?.id;
   const editingLocation = editorOpen && editing.kind === "location";
   const editingTime = editorOpen && editing.kind === "time";
+  const editingSubtitles = editorOpen && editing.kind === "subtitles";
   const editingView = editorOpen && editing.kind === "view";
   // Shifting needs a capture time to move, and only the owner's items can be moved.
   const canShift = !loading && items.some((m) => m.owner_id === user.id && m.taken_at !== null);
@@ -663,7 +668,8 @@ export function MediaGalleryOverlay({
   // Not under an editor, the evidence view or the slideshow: their keys must not play the item they
   // cover, and the show takes Space and M itself. Under a dialog (the shift dialog, the time editor)
   // keyBelongsToDialog keeps them off as well.
-  const videoKeys = useVideoKeys(videoRef, !editorOpen && !evidenceOpen && !showOpen);
+  const hasVideoKeys = !editorOpen && !evidenceOpen && !showOpen;
+  const videoKeys = useVideoKeys(videoRef, hasVideoKeys);
 
   function renderMedia() {
     // Under the evidence view or the slideshow a video would keep its sound and a 360° viewer its
@@ -704,6 +710,9 @@ export function MediaGalleryOverlay({
           initialPitch={currentItem.initial_pitch}
           initialFov={currentItem.initial_fov}
           keyframes={currentItem.keyframes}
+          subtitlesOf={currentItem.id}
+          subtitleSlot={subtitleSlot}
+          subtitleKeys={hasVideoKeys}
         />
       );
     }
@@ -717,6 +726,9 @@ export function MediaGalleryOverlay({
             controls
             autoPlay
             className="absolute inset-0 h-full w-full object-contain"
+            subtitlesOf={currentItem.id}
+            subtitleSlot={subtitleSlot}
+            subtitleKeys={hasVideoKeys}
             {...videoCheck.handlers}
             {...videoKeys}
           />
@@ -789,8 +801,8 @@ export function MediaGalleryOverlay({
           )}
 
           {/* At most the row less the title's least width and the gap (less a little room without a
-              title): on the narrowest phones a full toolbar (an own located 360° item in a trip or
-              an album, seven buttons) wraps onto a second line instead of running off the screen
+              title): on the narrowest phones a full toolbar (an own located 360° video in a trip or
+              an album, eight buttons) wraps onto a second line instead of running off the screen
               or squeezing the title to nothing. */}
           <div
             className={cn(
@@ -836,6 +848,16 @@ export function MediaGalleryOverlay({
                 title="Edit capture time"
               >
                 <Clock className="h-5 w-5" />
+              </button>
+            )}
+            {currentItem && isOwn && isVideo && (
+              <button
+                className={toolButton}
+                onClick={() => setEditing({ id: currentItem.id, kind: "subtitles" })}
+                aria-label="Subtitles"
+                title="Subtitles"
+              >
+                <Captions className="h-5 w-5" />
               </button>
             )}
             {currentItem && isOwn && is360 && (
@@ -954,16 +976,27 @@ export function MediaGalleryOverlay({
               // Clear of the video's controls bar. A large map on a phone held sideways would
               // then reach the toolbar; it covers most of the video anyway.
               isVideo && (mapLarge ? "mb-11 sm:mb-10 short:mb-0" : "mb-11 sm:mb-10 short:mb-11"),
+              // What the subtitles stand on: this row while the map is in it, as wide as the screen,
+              // and the label where the map is beside it.
+              mapLarge ? "relative lg:static short:static" : "relative sm:static short:static",
             )}
           >
             <div
               className={cn(
                 "flex min-w-0 items-center gap-2",
-                mapLarge ? "lg:flex-1 short:flex-1" : "flex-1",
+                mapLarge ? "lg:relative lg:flex-1 short:relative short:flex-1" : "flex-1 sm:relative short:relative",
                 hasMap ? "justify-start sm:justify-center" : "justify-center",
                 hasMap && LABEL_CLEARANCE[mapSize],
               )}
             >
+              {/* Where the player draws its subtitles. They stay clear of the label and the map,
+                  which cover the bottom of the video, where a browser would draw them. */}
+              {isVideo && (
+                <div
+                  ref={setSubtitleSlot}
+                  className={cn("absolute inset-x-0 bottom-full pb-2", hasMap && LABEL_CLEARANCE[mapSize])}
+                />
+              )}
               {mapLarge && <NavButton direction="prev" placement="row" disabled={!hasPrev} onClick={goPrev} />}
 
               {/* Position label: the position field and the date jump, then the item's date and
@@ -1062,6 +1095,11 @@ export function MediaGalleryOverlay({
         item={editingTime ? currentItem : null}
         onClose={() => setEditing(null)}
         onSaved={(result) => editing && handleTimeSaved(editing.id, result)}
+      />
+      <SubtitlesDialog
+        open={editingSubtitles && isOwn}
+        item={editingSubtitles ? currentItem : null}
+        onClose={() => setEditing(null)}
       />
       <ShiftTimesDialog
         open={shiftOpen}

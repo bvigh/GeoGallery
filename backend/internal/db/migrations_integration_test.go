@@ -1053,3 +1053,56 @@ func TestMigration000019_Slideshows(t *testing.T) {
 	migrateTo(t, m, 19)
 	assertSlideshows()
 }
+
+// Migration 20 adds the subtitle tracks: none for existing items, one per language, each gone with its
+// video. Its down drops them.
+func TestMigration000020_MediaSubtitles(t *testing.T) {
+	dsn := testdb.NewEmpty(t)
+	m := newMigrator(t, dsn)
+	migrateTo(t, m, 6)
+	seedLegacyData(t, dsn)
+	migrateTo(t, m, 19)
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		assert.False(t, tableExists(ctx, t, conn, "media_subtitle"))
+	})
+
+	migrateTo(t, m, 20)
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		var media string
+		require.NoError(t, conn.QueryRow(ctx, `SELECT id::text FROM media`).Scan(&media))
+		count := func() (n int) {
+			require.NoError(t, conn.QueryRow(ctx, `SELECT count(*) FROM media_subtitle`).Scan(&n))
+			return n
+		}
+		assert.Zero(t, count(), "nothing for the existing rows")
+
+		insert := func(language string, cues int) string {
+			_, err := conn.Exec(ctx, `INSERT INTO media_subtitle (media_id, language, webvtt, cues)
+				VALUES ($1, $2, 'WEBVTT', $3)`, media, language, cues)
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				return pgErr.Code
+			}
+			require.NoError(t, err)
+			return ""
+		}
+		for _, language := range []string{"en", "fil", "pt-BR", "es-419", "zh-Hant", "zh-Hant-HK"} {
+			assert.Empty(t, insert(language, 1), language)
+		}
+		assert.Equal(t, "23505", insert("en", 1), "one track per language")
+		for _, language := range []string{"", "EN", "e", "english", "en-us", "pt_BR", "zh-hant", "en-US-x-mine", "en "} {
+			assert.Equal(t, "23514", insert(language, 1), "%q is not canonical", language)
+		}
+		assert.Equal(t, "23514", insert("de", 0), "a track has a subtitle")
+
+		_, err := conn.Exec(ctx, `DELETE FROM media WHERE id = $1`, media)
+		require.NoError(t, err)
+		assert.Zero(t, count(), "the tracks go with the item")
+	})
+
+	migrateTo(t, m, 19)
+	withConn(t, dsn, func(ctx context.Context, conn *pgx.Conn) {
+		assert.False(t, tableExists(ctx, t, conn, "media_subtitle"))
+	})
+	migrateTo(t, m, 20)
+}

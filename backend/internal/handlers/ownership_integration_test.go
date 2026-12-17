@@ -150,6 +150,7 @@ func newOwnershipRouter(pool *pgxpool.Pool, store *fakeObjectStore) http.Handler
 	}
 	clockRules := NewCameraClockRuleHandler(pool)
 	settings := NewSettingsHandler(pool, ingest.CameraZone{})
+	subtitles := NewSubtitleHandler(pool)
 
 	r := chi.NewRouter()
 	r.Use(func(next http.Handler) http.Handler {
@@ -169,6 +170,10 @@ func newOwnershipRouter(pool *pgxpool.Pool, store *fakeObjectStore) http.Handler
 		r.Patch("/media/{id}/view-settings", media.UpdateViewSettings)
 		r.Get("/media/{id}/keyframes", media.GetKeyframes)
 		r.Put("/media/{id}/keyframes", media.ReplaceKeyframes)
+		r.Get("/media/{id}/subtitles", subtitles.List)
+		r.Get("/media/{id}/subtitles/{language}", subtitles.Get)
+		r.Put("/media/{id}/subtitles/{language}", subtitles.Put)
+		r.Delete("/media/{id}/subtitles/{language}", subtitles.Delete)
 		r.Delete("/media/{id}", media.Delete)
 		r.Get("/media/{id}/provenance", provenance.Get)
 		r.Get("/media/{id}/provenance/file", provenance.File)
@@ -347,6 +352,9 @@ func TestOwnership_ForeignResourcesAreInvisible(t *testing.T) {
 	f := newOwnershipFixture(t)
 	before := snapshotMedia(t, f.pool, f.mediaA)
 	beforeB := snapshotMedia(t, f.pool, f.mediaB)
+	subtitles := "/api/media/" + f.mediaA + "/subtitles"
+	setMediaType(t, f.pool, f.mediaA, "video")
+	require.Equal(t, http.StatusOK, do(t, f.router, f.userA, http.MethodPut, subtitles+"/en", srtOf("Mine")).Code)
 
 	guess := `{"media_id":"` + f.mediaA + `","guess_lat":47.5,"guess_lng":19.0,"guess_date":"2024-05-02","max_dist_km":100}`
 	tests := []struct {
@@ -363,6 +371,10 @@ func TestOwnership_ForeignResourcesAreInvisible(t *testing.T) {
 		{"update view settings", http.MethodPatch, "/api/media/" + f.mediaA + "/view-settings", `{"initial_yaw":45}`, http.StatusNotFound, "", 0},
 		{"get keyframes", http.MethodGet, "/api/media/" + f.mediaA + "/keyframes", "", http.StatusOK, "[]", http.StatusOK},
 		{"replace keyframes", http.MethodPut, "/api/media/" + f.mediaA + "/keyframes", `[{"time":1,"yaw":0,"pitch":0,"fov":90}]`, http.StatusNotFound, "", 0},
+		{"list subtitles", http.MethodGet, subtitles, "", http.StatusOK, "[]", http.StatusOK},
+		{"get subtitles", http.MethodGet, subtitles + "/en", "", http.StatusNotFound, "", http.StatusOK},
+		{"replace subtitles", http.MethodPut, subtitles + "/en", srtOf("Not yours"), http.StatusNotFound, "", 0},
+		{"delete subtitles", http.MethodDelete, subtitles + "/en", "", http.StatusNotFound, "", 0},
 		{"delete media", http.MethodDelete, "/api/media/" + f.mediaA, "", http.StatusNotFound, "", 0},
 		{"set capture time", http.MethodPatch, "/api/media/" + f.mediaA + "/taken-at",
 			`{"wall":"2024-05-02T13:00:00","utc_offset_min":0}`, http.StatusNotFound, "", 0},
@@ -393,6 +405,11 @@ func TestOwnership_ForeignResourcesAreInvisible(t *testing.T) {
 		rec := do(t, f.router, f.userA, http.MethodGet, "/api/media/"+f.mediaA+"/keyframes", "")
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assert.JSONEq(t, `[{"time":0,"yaw":10,"pitch":0,"fov":90},{"time":5,"yaw":20,"pitch":0,"fov":90}]`, rec.Body.String())
+	})
+
+	t.Run("owner gets subtitles", func(t *testing.T) {
+		assert.Equal(t, []string{"en"}, trackLanguages(decodeTracks(t, do(t, f.router, f.userA, http.MethodGet, subtitles, ""))))
+		assert.Contains(t, do(t, f.router, f.userA, http.MethodGet, subtitles+"/en", "").Body.String(), "Mine")
 	})
 
 	t.Run("A's resources are unchanged", func(t *testing.T) {

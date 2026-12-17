@@ -391,7 +391,8 @@ Where the code of Steps 1, 2 and 3 differs from or adds to the plan above. `CLAU
 - A browser that refuses to play a video with sound leaves the show paused on a Play button. Gallery play is always opened by a click, so this is rare; the show is never muted by itself.
 - A lost WebGL context is a failed slide: the notice for 3 s, then the next entry.
 - The info line is at the top left, apart from the bar, and stays when the bar hides. The button that hides it is in the bar.
-- The bar also comes back for its 3 s on the viewer's own keys (a step, Space, M) and on Tab, not only on pointer movement: where a step led and whether the sound is on are shown there.
+- The bar also comes back for its 3 s on the viewer's own keys (a step, Space, M, C) and on Tab, not only on pointer movement: where a step led and whether the sound is on are shown there.
+- A video's subtitles, which came after Steps 1 to 3, are shown in the show too: above the bar, clear of the map, and changed with C or with a captions button that the bar gets with the first video that has any.
 - The progress bar is one bar with separators between the entries up to 100 entries; beyond that it is plain, and a click still lands on the entry under it. Home and End on it go to the first and last entry.
 - "Play again" starts at the entry the show was opened on. The map's line starts at the lowest entry shown.
 - Arrow keys do not repeat while held.

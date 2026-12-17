@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { stubMediaPlayback } from "@/components/viewer/viewerTestUtils";
-import { listenVideoKeys, useVideoKeys } from "@/lib/videoKeys";
+import { listenVideoKeys, useVideoKeys, type VideoKeyActions } from "@/lib/videoKeys";
 
 function Player({
   enabled,
@@ -239,7 +239,7 @@ describe("listenVideoKeys", () => {
   let togglePlayback: Mock<() => void>;
   let toggleMute: Mock<() => void>;
   // What the listener is given: null while there is no video on screen.
-  let actions: { togglePlayback: () => void; toggleMute: () => void } | null;
+  let actions: VideoKeyActions | null;
   let stop: () => void;
 
   beforeEach(() => {
@@ -378,6 +378,40 @@ describe("listenVideoKeys", () => {
     send("keydown", M);
     expect(send("keyup", M).defaultPrevented).toBe(false);
     expect(send("keyup", SPACE).defaultPrevented).toBe(true);
+  });
+
+  describe("with some of the actions only", () => {
+    const C = { code: "KeyC", key: "c" };
+
+    it.each(["c", "C"])("changes the subtitles on %s, once while it is held", (key) => {
+      const cycleSubtitles = vi.fn();
+      actions = { cycleSubtitles };
+      expect(send("keydown", { code: "KeyC", key }).defaultPrevented).toBe(true);
+      expect(send("keydown", { code: "KeyC", key, repeat: true }).defaultPrevented).toBe(true);
+      expect(cycleSubtitles).toHaveBeenCalledOnce();
+      // Copying stays the browser's.
+      expect(send("keydown", { ...C, ctrlKey: true }).defaultPrevented).toBe(false);
+      expect(cycleSubtitles).toHaveBeenCalledOnce();
+    });
+
+    it("leaves a key without an action to the page, and to the other listeners", () => {
+      // Two at once, as over a flat video: the player's own Space and M, and the subtitles' C.
+      const cycleSubtitles = vi.fn();
+      const stopSubtitles = listenVideoKeys(() => ({ cycleSubtitles }));
+      expect(send("keydown", C).defaultPrevented).toBe(true);
+      expect(cycleSubtitles).toHaveBeenCalledOnce();
+      send("keydown", SPACE);
+      send("keydown", M);
+      expect(togglePlayback).toHaveBeenCalledOnce();
+      expect(toggleMute).toHaveBeenCalledOnce();
+      stopSubtitles();
+      expect(send("keydown", C).defaultPrevented).toBe(false);
+
+      actions = {};
+      expect(send("keydown", SPACE).defaultPrevented).toBe(false);
+      expect(send("keyup", SPACE).defaultPrevented).toBe(false);
+      expect(send("keydown", M).defaultPrevented).toBe(false);
+    });
   });
 
   it("removes both listeners on cleanup", () => {

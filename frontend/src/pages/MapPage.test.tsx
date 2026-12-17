@@ -7,8 +7,16 @@ import { MapPage, MediaPreview } from "./MapPage";
 import type { FilterPanel } from "@/components/map/FilterPanel";
 import type { EvidenceViewProps } from "@/components/evidence/EvidenceView";
 import { AuthContext } from "@/components/auth/AuthContext";
-import { stubMediaPlayback, withVideoSound } from "@/components/viewer/viewerTestUtils";
+import {
+  fakeCue,
+  stubMediaPlayback,
+  stubTextTracks,
+  textTrack,
+  trackModes,
+  withVideoSound,
+} from "@/components/viewer/viewerTestUtils";
 import { emptyFilters } from "@/lib/filters";
+import { chooseSubtitles } from "@/lib/subtitles";
 import { browserTimeZone, formatInstant } from "@/lib/time";
 import { BACK_DEPTH_KEY } from "@/lib/history";
 import { FOLLOWUP_FAILED } from "@/lib/timeEdit";
@@ -20,6 +28,8 @@ vi.mock("../api/client", () => ({
     listMedia: vi.fn(),
     getMediaUrl: vi.fn(),
     getKeyframes: vi.fn(),
+    listSubtitles: vi.fn(),
+    subtitlesUrl: (id: string, track: { language: string }) => `/api/media/${id}/subtitles/${track.language}`,
     listAlbums: vi.fn(),
     // The real AlbumMenu in the popup.
     mediaAlbums: vi.fn(),
@@ -91,12 +101,14 @@ vi.mock("../components/viewer/Video360", () => ({
     tapToPlay = true,
     autoPlay = true,
     keyframes,
+    subtitlesOf,
   }: {
     onClose: () => void;
     contained?: boolean;
     tapToPlay?: boolean;
     autoPlay?: boolean;
     keyframes?: unknown[];
+    subtitlesOf?: string;
   }) => (
     <div
       data-testid="video360"
@@ -104,6 +116,7 @@ vi.mock("../components/viewer/Video360", () => ({
       data-tap-to-play={String(tapToPlay)}
       data-auto-play={String(autoPlay)}
       data-keyframes={String(keyframes?.length ?? "")}
+      data-subtitles-of={subtitlesOf}
     >
       <button onClick={onClose}>Close 360 view</button>
     </div>
@@ -115,6 +128,7 @@ const mockApi = api as unknown as Record<
   | "listMedia"
   | "getMediaUrl"
   | "getKeyframes"
+  | "listSubtitles"
   | "listAlbums"
   | "mediaAlbums"
   | "addToAlbum"
@@ -247,6 +261,7 @@ describe("MapPage", () => {
     mockApi.listAlbums.mockResolvedValue(sampleAlbums);
     mockApi.getMediaUrl.mockResolvedValue("https://s3.example/x");
     mockApi.getKeyframes.mockResolvedValue([]);
+    mockApi.listSubtitles.mockResolvedValue([]);
   });
 
   it("passes trips and albums to FilterPanel", async () => {
@@ -690,6 +705,58 @@ describe("MapPage", () => {
       await waitFor(() => expect(mediaCalls()).toHaveLength(2));
       act(() => evidence.props!.onClose());
       expect(within(sheet()).getByText(formatInstant("2024-07-02T10:00:00Z", browserTimeZone()))).toBeInTheDocument();
+    });
+  });
+
+  describe("subtitles", () => {
+    const video = (id: string, overrides: Partial<MediaItem> = {}): MediaItem => ({
+      ...makeItem(id),
+      media_type: "video",
+      filename: `${id}.mp4`,
+      ...overrides,
+    });
+    const button = () => screen.queryByRole("button", { name: "Subtitles…" });
+
+    // A dialog left open would pop its history entry after the next test began.
+    afterEach(async () => {
+      cleanup();
+      await settle();
+    });
+
+    it.each(["video", "video_360"] as const)("has a button for them on the card of an own %s", async (mediaType) => {
+      await selectItem(video("v", { media_type: mediaType }));
+      expect(button()).toHaveClass("touch:min-h-11");
+    });
+
+    it.each([
+      ["a photo", makeItem("p")],
+      ["a 360° photo", { ...makeItem("p"), media_type: "photo_360" as const }],
+      ["another member's video", video("v", { owner_id: "u-bob", owner_name: "Bob" })],
+    ])("has none on the card of %s", async (_name, item) => {
+      await selectItem(item);
+      expect(screen.getByRole("button", { name: "Albums" })).toBeInTheDocument();
+      expect(button()).not.toBeInTheDocument();
+    });
+
+    it("opens the selected video's subtitles, with the cluster arrows kept off the dialog", async () => {
+      mockApi.listSubtitles.mockResolvedValue([{ language: "en", cues: 1200, updated_at: "v1" }]);
+      serveMedia([video("a"), video("b")]);
+      renderPage();
+      await userEvent.click(await screen.findByRole("button", { name: "select cluster" }));
+      expect(mockApi.listSubtitles).not.toHaveBeenCalled();
+
+      await userEvent.click(button()!);
+      const dialog = await screen.findByRole("dialog", { name: "Subtitles" });
+      expect(within(dialog).getByText("a.mp4")).toBeInTheDocument();
+      expect(await within(dialog).findByRole("button", { name: "Delete English subtitles" })).toBeInTheDocument();
+      expect(mockApi.listSubtitles).toHaveBeenCalledExactlyOnceWith("a", expect.any(AbortSignal));
+
+      fireEvent.keyDown(document.body, { key: "ArrowRight" });
+      expect(within(dialog).getByText("a.mp4")).toBeInTheDocument();
+      await userEvent.keyboard("{Escape}");
+      await settle();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.getByText("a.mp4")).toBeInTheDocument();
     });
   });
 
@@ -1197,6 +1264,62 @@ describe("MapPage", () => {
         expect(dialog.querySelector("video")!.muted).toBe(startMuted);
       }
     );
+
+    describe("subtitles", () => {
+      const tracks = [
+        { language: "en", cues: 1, updated_at: "v1" },
+        { language: "hu", cues: 1, updated_at: "v1" },
+      ];
+      let stub: ReturnType<typeof stubTextTracks>;
+
+      beforeEach(() => {
+        stub = stubTextTracks();
+        mockApi.listSubtitles.mockResolvedValue(tracks);
+      });
+
+      afterEach(() => {
+        cleanup();
+        act(() => chooseSubtitles(undefined));
+        stub.restore();
+      });
+
+      it("are shown over a video, above its controls, and changed with C", async () => {
+        await select([{ ...makeItem("v"), media_type: "video" }], "select v");
+        // The card's small preview has none.
+        expect(mockApi.listSubtitles).not.toHaveBeenCalled();
+        await openFullscreen();
+        const dialog = screen.getByRole("dialog");
+        const video = dialog.querySelector("video")!;
+        await waitFor(() => expect(trackModes(video)).toBe("en:showing hu:disabled"));
+        expect(mockApi.listSubtitles).toHaveBeenCalledExactlyOnceWith("v", expect.any(AbortSignal));
+        act(() => textTrack(video, "en").due(fakeCue("Hello")));
+        expect(within(dialog).getByTestId("subtitles")).toHaveTextContent("Hello");
+        expect(within(dialog).getByTestId("subtitles")).toHaveClass("absolute", "bottom-16");
+
+        fireEvent.keyDown(document.body, { key: "c", code: "KeyC" });
+        expect(trackModes(video)).toBe("en:disabled hu:showing");
+      });
+
+      it("are another member's to show too", async () => {
+        const theirs: MediaItem = { ...makeItem("v"), media_type: "video", owner_id: "u-bob", owner_name: "Bob" };
+        await select([theirs], "select v");
+        await openFullscreen();
+        await waitFor(() =>
+          expect(trackModes(screen.getByRole("dialog").querySelector("video")!)).toBe("en:showing hu:disabled")
+        );
+      });
+
+      it("are given to the 360° viewer, and not to the card's preview of it", async () => {
+        await select([{ ...makeItem("s"), media_type: "video_360" }], "select s");
+        await settle();
+        for (const preview of screen.queryAllByTestId("video360")) {
+          expect(preview).not.toHaveAttribute("data-subtitles-of");
+        }
+        await openFullscreen();
+        const full = screen.getAllByTestId("video360").find((el) => el.dataset.contained === "false");
+        expect(full).toHaveAttribute("data-subtitles-of", "s");
+      });
+    });
 
     it.each([
       ["photo_360", "panorama"],

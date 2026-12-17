@@ -3,7 +3,7 @@ import L from "leaflet";
 import { CircleMarker, Marker, Polyline, useMap } from "react-leaflet";
 import { GalleryMapController } from "@/components/map/GalleryMapController";
 import { CURRENT_MARKER_ICON, MARKER_COLORS, markerColor } from "@/components/map/galleryMarkers";
-import { MiniMapOverlay } from "@/components/map/MiniMapOverlay";
+import { MiniMapOverlay, type MiniMapSize } from "@/components/map/MiniMapOverlay";
 import { TOP_MARKER_Z_INDEX_OFFSET } from "@/components/map/markers";
 import { mapFocus, trailPositions } from "@/lib/slideshow";
 import type { SlideshowEntry } from "@/types";
@@ -18,6 +18,8 @@ export interface SlideshowMapProps {
   trail: boolean;
   // False makes the map jump to each entry (reduced motion).
   animate: boolean;
+  // The size chosen with the map's buttons.
+  onSizeChange?: (size: MiniMapSize) => void;
 }
 
 // An entry that has a position, as the map draws it. index: its place in the show.
@@ -134,14 +136,18 @@ function ShowOnMap({
 // The show's corner map: where every entry was taken, the entry on show in green, and a line
 // through the entries shown so far. It reads the entries only and asks the server nothing.
 // Nothing is rendered for a show without a located entry.
-export function SlideshowMap(props: SlideshowMapProps) {
+export function SlideshowMap({ onSizeChange, ...props }: SlideshowMapProps) {
   const { entries } = props;
   const dots = useMemo(() => locatedDots(entries), [entries]);
   if (dots.length === 0) return null;
   return (
     // Clear of the bar's band, which is two rows high on a phone. A fixed offset, not one that
     // follows the bar: nothing moves when the bar hides.
-    <MiniMapOverlay defaultSize="small" className="bottom-[6.5rem] sm:bottom-16 short:bottom-16">
+    <MiniMapOverlay
+      defaultSize="small"
+      className="bottom-[6.5rem] sm:bottom-16 short:bottom-16"
+      onSizeChange={onSizeChange}
+    >
       <ShowOnMap {...props} dots={dots} />
     </MiniMapOverlay>
   );
