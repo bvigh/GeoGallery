@@ -7,8 +7,16 @@ import { MediaGalleryOverlay } from "@/components/MediaGalleryOverlay";
 import { AuthContext } from "@/components/auth/AuthContext";
 import type { EvidenceViewProps } from "@/components/evidence/EvidenceView";
 import type { SlideshowPlayerProps } from "@/components/slideshow/SlideshowPlayer";
-import { stubMediaPlayback, withVideoSound } from "@/components/viewer/viewerTestUtils";
+import {
+  fakeCue,
+  stubMediaPlayback,
+  stubTextTracks,
+  textTrack,
+  trackModes,
+  withVideoSound,
+} from "@/components/viewer/viewerTestUtils";
 import { GALLERY_SETTINGS } from "@/lib/slideshow";
+import { chooseSubtitles } from "@/lib/subtitles";
 import { formatInstant } from "@/lib/time";
 import { BACK_DEPTH_KEY } from "@/lib/history";
 import { FOLLOWUP_FAILED, FOLLOWUP_FAILED_SHIFT, SHIFT_OUTCOME_UNKNOWN } from "@/lib/timeEdit";
@@ -23,6 +31,8 @@ vi.mock("@/api/client", async (importOriginal) => {
       getMediaUrl: vi.fn(),
       getMediaUrls: vi.fn(),
       getKeyframes: vi.fn(),
+      listSubtitles: vi.fn(),
+      subtitlesUrl: actual.api.subtitlesUrl,
       delete: vi.fn(),
       // The real AlbumMenu in the header.
       listAlbums: vi.fn(),
@@ -143,8 +153,14 @@ type ViewerProps = {
   captureRef?: Ref<() => typeof capturedView>;
   captureTimeRef?: Ref<() => number>;
   controlRef?: Ref<{ pause: () => void; seek: (t: number) => void; seekAndApply: (t: number) => void }>;
+  subtitlesOf?: string;
+  subtitleSlot?: HTMLElement | null;
+  subtitleKeys?: boolean;
 };
-function viewerAttrs({ url, initialYaw, keyframes, captureRef, captureTimeRef, controlRef }: ViewerProps) {
+// What the 360° viewer on screen was given of its subtitles (Video360.test.tsx tests what it draws).
+let sphereSubtitles: Pick<ViewerProps, "subtitlesOf" | "subtitleSlot" | "subtitleKeys"> = {};
+function viewerAttrs({ url, initialYaw, keyframes, captureRef, captureTimeRef, controlRef, ...subtitles }: ViewerProps) {
+  sphereSubtitles = subtitles;
   viewerUrls.push(url);
   if (captureRef) captureRef.current = () => capturedView;
   if (captureTimeRef) captureTimeRef.current = () => capturedTime;
@@ -168,6 +184,7 @@ const mockApi = api as unknown as Record<
   | "getMediaUrl"
   | "getMediaUrls"
   | "getKeyframes"
+  | "listSubtitles"
   | "delete"
   | "listAlbums"
   | "mediaAlbums"
@@ -286,6 +303,7 @@ describe("MediaGalleryOverlay", () => {
     mockApi.listMedia.mockResolvedValue([shared, own]);
     mockApi.getMediaUrl.mockResolvedValue("https://s3.example/x");
     mockApi.getKeyframes.mockResolvedValue([]);
+    mockApi.listSubtitles.mockResolvedValue([]);
   });
 
   it("fetches media with the given params and shows the title", async () => {
@@ -1519,6 +1537,119 @@ describe("MediaGalleryOverlay", () => {
         expect(props.onClose).not.toHaveBeenCalled();
         expect(depth()).toBe(1);
       });
+    });
+  });
+
+  describe("subtitles", () => {
+    const clip = makeItem("clip", { media_type: "video", filename: "clip.mp4", taken_at: "2025-06-01T10:00:00Z" });
+    const sphere = makeItem("sphere", { media_type: "video_360", filename: "sphere.mp4", taken_at: "2025-06-02T10:00:00Z" });
+    const photo = makeItem("photo", { taken_at: "2025-06-03T10:00:00Z" });
+    const theirs = makeItem("theirs", { ...clip, id: "theirs", taken_at: "2025-06-04T10:00:00Z", owner_id: "u-bob", owner_name: "Bob" });
+    let stub: ReturnType<typeof stubTextTracks>;
+
+    beforeEach(() => {
+      stubMediaPlayback();
+      stub = stubTextTracks();
+      mockApi.listMedia.mockResolvedValue([clip, sphere, photo, theirs]);
+      mockApi.listSubtitles.mockResolvedValue([
+        { language: "en", cues: 2, updated_at: "v1" },
+        { language: "hu", cues: 2, updated_at: "v1" },
+      ]);
+    });
+
+    // A dialog left open would pop its history entry after the next test began.
+    afterEach(async () => {
+      cleanup();
+      await settleHistory();
+      act(() => chooseSubtitles(undefined));
+      stub.restore();
+      vi.restoreAllMocks();
+    });
+
+    const flatVideo = () => document.querySelector("video")!;
+    const overlay = () => screen.queryByTestId("subtitles");
+    const next = () => userEvent.click(screen.getByRole("button", { name: "Next" }));
+    const editButton = () => screen.queryByRole("button", { name: "Subtitles" });
+
+    it("stand on the position label, which covers the bottom of the video, with the map beside them", async () => {
+      renderOverlay();
+      await findPosition("1 / 4");
+      await waitFor(() => expect(trackModes(flatVideo())).toBe("en:showing hu:disabled"));
+      act(() => textTrack(flatVideo(), "en").due(fakeCue("Hello")));
+      expect(overlay()).toHaveTextContent("Hello");
+
+      const slot = overlay()!.parentElement!;
+      expect(slot).toHaveClass("absolute", "bottom-full");
+      expect(slot.parentElement).toBe(labelBox("1 / 4"));
+      // As far from the map as the label is.
+      for (const name of labelBox("1 / 4").className.split(" ").filter((c) => /^(sm|lg|xl|short):p[lrx]-/.test(c))) {
+        expect(slot).toHaveClass(name);
+      }
+    });
+
+    it("are drawn the same way over a 360° video", async () => {
+      renderOverlay();
+      await findPosition("1 / 4");
+      await next();
+      await screen.findByTestId("video360");
+      expect(sphereSubtitles).toMatchObject({ subtitlesOf: "sphere", subtitleKeys: true });
+      expect(sphereSubtitles.subtitleSlot!.parentElement).toBe(labelBox("2 / 4"));
+    });
+
+    it("are asked for videos only, another member's included", async () => {
+      renderOverlay({ initialItemId: "photo" });
+      await findPosition("3 / 4");
+      expect(mockApi.listSubtitles).not.toHaveBeenCalled();
+      await next();
+      await findPosition("4 / 4");
+      await waitFor(() => expect(trackModes(flatVideo())).toBe("en:showing hu:disabled"));
+      expect(mockApi.listSubtitles).toHaveBeenCalledExactlyOnceWith("theirs", expect.any(AbortSignal));
+    });
+
+    it("are the owner's to change, on videos alone", async () => {
+      renderOverlay();
+      await findPosition("1 / 4");
+      expect(editButton()).toHaveClass("touch:min-h-11", "touch:min-w-11");
+      await next();
+      await findPosition("2 / 4");
+      expect(editButton()).toBeInTheDocument();
+      await next();
+      await findPosition("3 / 4");
+      expect(editButton()).not.toBeInTheDocument();
+      await next();
+      await findPosition("4 / 4");
+      expect(editButton()).not.toBeInTheDocument();
+    });
+
+    it("are edited in a dialog over the video, which keeps the gallery's and the video's keys", async () => {
+      const { props } = renderOverlay();
+      await findPosition("1 / 4");
+      await waitFor(() => expect(trackModes(flatVideo())).toBe("en:showing hu:disabled"));
+      await userEvent.click(editButton()!);
+      const dialog = await screen.findByRole("dialog", { name: "Subtitles" });
+      expect(await within(dialog).findByRole("button", { name: "Delete English subtitles" })).toBeInTheDocument();
+      expect(within(dialog).getByText("clip.mp4")).toBeInTheDocument();
+
+      for (const key of ["ArrowRight", "c", "m"]) fireEvent.keyDown(document.body, { key });
+      expect(getPosition("1 / 4")).toBeInTheDocument();
+      expect(trackModes(flatVideo())).toBe("en:showing hu:disabled");
+      expect(flatVideo().muted).toBe(true);
+
+      await userEvent.keyboard("{Escape}");
+      await settleHistory();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(props.onClose).not.toHaveBeenCalled();
+      fireEvent.keyDown(document.body, { key: "c" });
+      expect(trackModes(flatVideo())).toBe("en:disabled hu:showing");
+    });
+
+    it("leave C to an editor over the video", async () => {
+      renderOverlay();
+      await findPosition("1 / 4");
+      await waitFor(() => expect(trackModes(flatVideo())).toBe("en:showing hu:disabled"));
+      await userEvent.click(screen.getByRole("button", { name: "Edit GPS location" }));
+      fireEvent.keyDown(document.body, { key: "c" });
+      expect(trackModes(flatVideo())).toBe("en:showing hu:disabled");
     });
   });
 

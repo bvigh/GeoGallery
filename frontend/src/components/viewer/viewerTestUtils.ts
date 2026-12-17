@@ -29,6 +29,115 @@ export function withVideoSound(startMuted: boolean) {
   };
 }
 
+// A cue as the browser hands it over: its markup comes as a new fragment each time.
+export function fakeCue(html: string): VTTCue {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  return { getCueAsHTML: () => template.content.cloneNode(true) as DocumentFragment } as VTTCue;
+}
+
+// What stubTextTracks gives a <track>.
+export interface FakeTextTrack extends EventTarget {
+  mode: TextTrackMode;
+  // The cues due from now on, as a playing video brings them.
+  due: (...cues: VTTCue[]) => void;
+}
+
+// jsdom has no text tracks. These keep to what browsers do where the app relies on it: a new track is
+// disabled, a change of mode fires one "change" on the video's list once the script is done, and a
+// disabled track has no active cues. With the Fullscreen API, which jsdom lacks too, so a video's
+// subtitles are the app's to draw; setFullscreen(element) goes there and back. Returns the cleanup.
+export function stubTextTracks() {
+  const lists = new WeakMap<Element, EventTarget>();
+  const tracks = new WeakMap<Element, FakeTextTrack>();
+  const pending = new WeakSet<EventTarget>();
+
+  function listOf(video: Element): EventTarget {
+    let list = lists.get(video);
+    if (!list) lists.set(video, (list = new EventTarget()));
+    return list;
+  }
+
+  function changed(video: Element | null) {
+    const list = video && listOf(video);
+    if (!list || pending.has(list)) return;
+    pending.add(list);
+    queueMicrotask(() => {
+      pending.delete(list);
+      list.dispatchEvent(new Event("change"));
+    });
+  }
+
+  class Track extends EventTarget implements FakeTextTrack {
+    private on: TextTrackMode = "disabled";
+    private cues: VTTCue[] = [];
+    constructor(private el: HTMLTrackElement) {
+      super();
+    }
+    get mode() {
+      return this.on;
+    }
+    set mode(mode: TextTrackMode) {
+      if (mode === this.on) return;
+      this.on = mode;
+      changed(this.el.parentElement);
+    }
+    get activeCues() {
+      return this.on === "disabled" ? null : this.cues;
+    }
+    due(...cues: VTTCue[]) {
+      this.cues = cues;
+      if (this.on !== "disabled") this.dispatchEvent(new Event("cuechange"));
+    }
+  }
+
+  let fullscreen: Element | null = null;
+  const undo = [
+    define(HTMLMediaElement.prototype, "textTracks", function (this: HTMLMediaElement) {
+      return listOf(this);
+    }),
+    define(HTMLTrackElement.prototype, "track", function (this: HTMLTrackElement) {
+      let track = tracks.get(this);
+      if (!track) tracks.set(this, (track = new Track(this)));
+      return track;
+    }),
+    define(document, "fullscreenEnabled", () => true),
+    define(document, "fullscreenElement", () => fullscreen),
+  ];
+
+  return {
+    restore: () => undo.forEach((fn) => fn()),
+    setFullscreen(element: Element | null) {
+      fullscreen = element;
+      act(() => {
+        document.dispatchEvent(new Event("fullscreenchange"));
+      });
+    },
+  };
+}
+
+// The video's tracks by language, as stubTextTracks made them.
+export function textTrack(video: HTMLVideoElement, language: string): FakeTextTrack {
+  const el = [...video.querySelectorAll("track")].find((t) => t.srclang === language);
+  if (!el) throw new Error(`no ${language} track`);
+  return el.track as unknown as FakeTextTrack;
+}
+
+// "ar:disabled en:showing": every track's language and mode, in order.
+export function trackModes(video: HTMLVideoElement): string {
+  return [...video.querySelectorAll("track")].map((t) => `${t.srclang}:${t.track.mode}`).join(" ");
+}
+
+// A getter in place of a property, and back.
+function define(target: object, name: string, get: () => unknown): () => void {
+  const own = Object.getOwnPropertyDescriptor(target, name);
+  Object.defineProperty(target, name, { get, configurable: true });
+  return () => {
+    if (own) Object.defineProperty(target, name, own);
+    else delete (target as Record<string, unknown>)[name];
+  };
+}
+
 // Where a zoomed or moved picture is drawn, as the transform it would have at its box's own size. A
 // zoomed photo is laid out larger and scaled back down (zoom.ts's placement), so its own transform
 // does not say. The factors are powers of two, so the numbers come back exactly.

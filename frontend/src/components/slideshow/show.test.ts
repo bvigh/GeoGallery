@@ -252,6 +252,8 @@ function open(
   const stage = document.createElement("div");
   document.body.appendChild(stage);
   const states: ShowState[] = [];
+  // The <video> on the stage as each state was told, null for none.
+  const videosTold: (HTMLVideoElement | null)[] = [];
   const progress: [number, number, number][] = [];
   const engine = createShow({
     stage,
@@ -260,7 +262,10 @@ function open(
     startIndex: o.startIndex ?? 0,
     startMuted: o.startMuted ?? false,
     reducedMotion: o.reducedMotion ?? false,
-    onState: (state) => states.push(state),
+    onState(state, onStage) {
+      states.push(state);
+      videosTold.push(onStage);
+    },
     onProgress: (index, fraction, nowMs) => progress.push([index, fraction, nowMs]),
   });
   shows.push({ engine, stage });
@@ -269,6 +274,7 @@ function open(
     engine,
     stage,
     states,
+    videosTold,
     progress,
     loader,
     state: () => engine.getState(),
@@ -528,6 +534,62 @@ describe("a video", () => {
     show.engine.dispatch({ type: "togglePause" });
     await clock.advance(50);
     expect(show.state()).toMatchObject({ paused: "user", buffering: false });
+  });
+});
+
+describe("the video it tells its host of", () => {
+  it("is the one on the stage, from the state that shows it to the state that does not", async () => {
+    const show = open([photo("a"), video("v"), photo("b")], {
+      settings: { transition: "cut" },
+      before: (loader) => loader.set(1, "loading"),
+    });
+    expect(show.videosTold).toEqual([null]);
+
+    show.engine.dispatch({ type: "step", delta: 1 });
+    // Its slide is not there yet: there is nothing to draw over.
+    expect(last(show.states)).toMatchObject({ index: 1, phase: "loading" });
+    expect(last(show.videosTold)).toBeNull();
+
+    show.loader.set(1, "ready");
+    await clock.frame();
+    expect(last(show.states)).toMatchObject({ index: 1, phase: "running" });
+    expect(last(show.videosTold)).toBe(show.loader.video(1));
+
+    show.engine.dispatch({ type: "togglePause" });
+    expect(last(show.states).paused).toBe("user");
+    expect(last(show.videosTold)).toBe(show.loader.video(1));
+
+    show.engine.dispatch({ type: "step", delta: 1 });
+    expect(last(show.states)).toMatchObject({ index: 2, phase: "running" });
+    expect(last(show.videosTold)).toBeNull();
+  });
+
+  it("is not the one that is fading out, whose entry is over", async () => {
+    const show = open([video("v"), photo("b")]);
+    await play(300);
+    setVideoTime(show.loader.video(0), 10, true);
+    await clock.frame();
+    expect(last(show.states)).toMatchObject({ index: 1 });
+    expect(show.onStage()).toEqual([0, 1]);
+    expect(last(show.videosTold)).toBeNull();
+
+    // Nor while the next slide is still awaited.
+    const late = open([video("v"), photo("b")], { before: (loader) => loader.set(1, "loading") });
+    await play(300);
+    setVideoTime(late.loader.video(0), 10, true);
+    await clock.frame();
+    expect(last(late.states)).toMatchObject({ index: 1, phase: "loading" });
+    expect(late.onStage()).toEqual([0]);
+    expect(last(late.videosTold)).toBeNull();
+  });
+
+  it("is none once the video failed", async () => {
+    const show = open([video("v"), photo("b")]);
+    expect(last(show.videosTold)).toBe(show.loader.video(0));
+    show.slide(0).lost = "decode";
+    await play(100);
+    expect(last(show.states)).toMatchObject({ phase: "failed", failure: "decode" });
+    expect(last(show.videosTold)).toBeNull();
   });
 });
 

@@ -105,6 +105,7 @@ func newTestRouter(t *testing.T) http.Handler {
 		clockRules: handlers.NewCameraClockRuleHandler(nil),
 		settings:   handlers.NewSettingsHandler(refusingPool(t), ingest.CameraZone{}),
 		slideshows: handlers.NewSlideshowHandler(refusingPool(t), nil),
+		subtitles:  handlers.NewSubtitleHandler(refusingPool(t)),
 	}
 	return newRouter(cop, auth.New(store, nil, cfg), h)
 }
@@ -251,6 +252,19 @@ func TestRouter_AuthWiring(t *testing.T) {
 		{"anonymous slideshow", http.MethodGet, "/api/slideshows/" + mediaID, false, "", nil, http.StatusUnauthorized},
 		{"anonymous slideshow save", http.MethodPut, "/api/slideshows/" + mediaID, false, "", nil, http.StatusUnauthorized},
 		{"anonymous slideshow delete", http.MethodDelete, "/api/slideshows/" + mediaID, false, "", nil, http.StatusUnauthorized},
+
+		// Subtitles are open to tokens, as keyframes are. The handler's pool refuses every connection,
+		// so a 500 shows a request reached it, and a 400 that the body is checked before the database.
+		{"token lists subtitles", http.MethodGet, "/api/media/" + mediaID + "/subtitles", true, "", nil, http.StatusInternalServerError},
+		{"token reads subtitles", http.MethodGet, "/api/media/" + mediaID + "/subtitles/en", true, "", nil, http.StatusInternalServerError},
+		{"token stores subtitles, no body", http.MethodPut, "/api/media/" + mediaID + "/subtitles/en", true, "", nil, http.StatusBadRequest},
+		{"token deletes subtitles", http.MethodDelete, "/api/media/" + mediaID + "/subtitles/en", true, "", nil, http.StatusInternalServerError},
+		{"session reads subtitles", http.MethodGet, "/api/media/" + mediaID + "/subtitles/en", false, userSession, nil, http.StatusInternalServerError},
+		{"session stores subtitles, malformed id", http.MethodPut, "/api/media/" + badID + "/subtitles/en", false, userSession, nil, http.StatusNotFound},
+		{"anonymous subtitle list", http.MethodGet, "/api/media/" + mediaID + "/subtitles", false, "", nil, http.StatusUnauthorized},
+		{"anonymous subtitles", http.MethodGet, "/api/media/" + mediaID + "/subtitles/en", false, "", nil, http.StatusUnauthorized},
+		{"anonymous subtitle store", http.MethodPut, "/api/media/" + mediaID + "/subtitles/en", false, "", nil, http.StatusUnauthorized},
+		{"anonymous subtitle delete", http.MethodDelete, "/api/media/" + mediaID + "/subtitles/en", false, "", nil, http.StatusUnauthorized},
 
 		{"session lists tokens", http.MethodGet, "/api/tokens", false, userSession, nil, http.StatusOK},
 		{"non-admin session admin route", http.MethodGet, "/api/admin/users", false, userSession, nil, http.StatusForbidden},

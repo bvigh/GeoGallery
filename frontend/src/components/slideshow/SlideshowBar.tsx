@@ -7,6 +7,8 @@ import {
   type RefObject,
 } from "react";
 import {
+  Captions,
+  CaptionsOff,
   Info,
   Maximize,
   Minimize,
@@ -29,6 +31,9 @@ export interface SlideshowBarProps {
   infoShown: boolean;
   // null: this browser has no full screen here, so there is no button.
   fullscreen: boolean | null;
+  // The captions button: null while no entry shown so far had subtitles. From then on it stays,
+  // disabled on an entry without, so the buttons beside it do not move from slide to slide.
+  subtitles: { label: string; on: boolean; available: boolean } | null;
   // The slider's aria-valuetext.
   valueText: string;
   // The progress fill. The player writes its transform (scaleX) on every frame, without a render.
@@ -37,6 +42,7 @@ export interface SlideshowBarProps {
   onStep(delta: 1 | -1): void;
   onJump(index: number): void;
   onToggleMute(): void;
+  onCycleSubtitles(): void;
   onToggleInfo(): void;
   onToggleFullscreen(): void;
   onClose(): void;
@@ -101,12 +107,14 @@ export function SlideshowBar({
   hidden,
   infoShown,
   fullscreen,
+  subtitles,
   valueText,
   fillRef,
   onTogglePause,
   onStep,
   onJump,
   onToggleMute,
+  onCycleSubtitles,
   onToggleInfo,
   onToggleFullscreen,
   onClose,
@@ -148,7 +156,8 @@ export function SlideshowBar({
       role="group"
       aria-label="Slideshow controls"
       className={cn(
-        // No gap and little padding on a phone: seven 44 px buttons are 308 px of a 320 px screen.
+        // No gap and little padding on a phone: seven 44 px buttons are 308 px of a 320 px screen,
+        // and eight, with the captions button, 352 px of a 360 px one.
         "absolute inset-x-0 bottom-0 z-[900] flex flex-wrap items-center px-1 pb-1 pt-2 text-white transition-opacity duration-300 motion-reduce:transition-none sm:gap-x-1 sm:px-2 short:gap-x-1 short:px-2",
         hidden && HIDDEN,
       )}
@@ -231,6 +240,15 @@ export function SlideshowBar({
           <Volume2 className="h-5 w-5" aria-hidden="true" />
         )}
       </BarButton>
+      {subtitles && (
+        <BarButton label={subtitles.label} disabled={!subtitles.available} onClick={onCycleSubtitles}>
+          {subtitles.on ? (
+            <Captions className="h-5 w-5" aria-hidden="true" />
+          ) : (
+            <CaptionsOff className="h-5 w-5" aria-hidden="true" />
+          )}
+        </BarButton>
+      )}
       {fullscreen !== null && (
         <BarButton label={fullscreen ? "Exit full screen" : "Full screen"} onClick={onToggleFullscreen}>
           {fullscreen ? (

@@ -1,5 +1,5 @@
 import { createElement, StrictMode, type ElementType, type ReactNode } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import L from "leaflet";
 import { CURRENT_MARKER_ICON, MARKER_COLORS } from "@/components/map/galleryMarkers";
@@ -504,6 +504,17 @@ describe("SlideshowMap", () => {
       expect(root).not.toHaveClass("bottom-4");
       expect(screen.getByRole("button", { name: "Enlarge map" })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Hide map" })).toBeInTheDocument();
+    });
+
+    it("says which size the viewer gives it, for what stands beside it", () => {
+      const onSizeChange = vi.fn();
+      renderMap({ onSizeChange });
+      expect(onSizeChange).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Enlarge map" }));
+      expect(onSizeChange).toHaveBeenLastCalledWith("large");
+      fireEvent.click(screen.getByRole("button", { name: "Hide map" }));
+      expect(onSizeChange).toHaveBeenLastCalledWith("hidden");
+      expect(onSizeChange).toHaveBeenCalledTimes(2);
     });
 
     it("turns Leaflet's own keys off, so the arrows step the show after a click on the map", () => {

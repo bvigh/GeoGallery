@@ -6,8 +6,14 @@ import { E2E_DIR, authFile } from "./support";
 const FIXTURE = path.join(E2E_DIR, "fixtures", "gps.jpg");
 
 // Mounting a tab fetches its data. Wait for the response, or an empty first render passes for "nothing there".
-function nextGet(page: Page, pathname: string) {
-  return page.waitForResponse((r) => r.request().method() === "GET" && new URL(r.url()).pathname === pathname);
+// Of a request that ran to its end: the one the first of StrictMode's two mounts makes is aborted,
+// and its response may have no body to read (empty-library.e2e.ts).
+async function nextGet(page: Page, pathname: string) {
+  const request = await page.waitForEvent(
+    "requestfinished",
+    (r) => r.method() === "GET" && new URL(r.url()).pathname === pathname
+  );
+  return (await request.response())!;
 }
 
 test("alice shares an upload with bob through an album, then removes him", async ({ browser }) => {

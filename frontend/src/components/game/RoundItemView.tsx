@@ -52,6 +52,7 @@ function RoundItemMedia({ result, title, onClose }: { result: ChallengeRoundResu
         initialPitch={result.initial_pitch}
         initialFov={result.initial_fov}
         keyframes={keyframes}
+        subtitlesOf={result.media_id ?? undefined}
       />
     );
   }
@@ -76,6 +77,8 @@ function RoundItemMedia({ result, title, onClose }: { result: ChallengeRoundResu
           controls
           autoPlay
           className="absolute inset-0 h-full w-full object-contain outline-none"
+          subtitlesOf={result.media_id ?? undefined}
+          subtitleClassName="bottom-16"
           {...videoCheck.handlers}
           {...videoKeys}
         />

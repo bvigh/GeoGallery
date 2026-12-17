@@ -16,6 +16,7 @@ function handlers() {
     onStep: vi.fn(),
     onJump: vi.fn(),
     onToggleMute: vi.fn(),
+    onCycleSubtitles: vi.fn(),
     onToggleInfo: vi.fn(),
     onToggleFullscreen: vi.fn(),
     onClose: vi.fn(),
@@ -29,6 +30,7 @@ function barProps(over: Partial<SlideshowBarProps> = {}): SlideshowBarProps {
     hidden: false,
     infoShown: true,
     fullscreen: false,
+    subtitles: null,
     valueText: "3 of 5",
     fillRef: createRef<HTMLDivElement>(),
     ...handlers(),
@@ -135,6 +137,30 @@ describe("SlideshowBar", () => {
       update({ fullscreen: true });
       expect(button("Exit full screen")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Full screen" })).not.toBeInTheDocument();
+    });
+
+    it("has a captions button after Mute once a video with subtitles was shown", () => {
+      const { bar, onCycleSubtitles, update } = renderBar();
+      expect(names(bar)).not.toContain("Subtitles: English");
+
+      update({ subtitles: { label: "Subtitles: English", on: true, available: true } });
+      expect(names(bar).slice(5)).toEqual(["Mute", "Subtitles: English", "Full screen", "Close slideshow"]);
+      expect(bar.querySelector(".lucide-captions")).toBeInTheDocument();
+      fireEvent.click(button("Subtitles: English"));
+      expect(onCycleSubtitles).toHaveBeenCalledTimes(1);
+
+      update({ subtitles: { label: "Subtitles: off", on: false, available: true } });
+      expect(button("Subtitles: off")).toHaveAttribute("title", "Subtitles: off");
+      expect(bar.querySelector(".lucide-captions-off")).toBeInTheDocument();
+    });
+
+    it("turns the captions button off on an entry without subtitles, where a click on it does nothing", () => {
+      const { onCycleSubtitles } = renderBar({ subtitles: { label: "No subtitles", on: false, available: false } });
+      expect(button("No subtitles")).toHaveAttribute("aria-disabled", "true");
+      // Still focusable: a disabled button under the focus would drop it to <body>.
+      expect(button("No subtitles")).not.toBeDisabled();
+      fireEvent.click(button("No subtitles"));
+      expect(onCycleSubtitles).not.toHaveBeenCalled();
     });
 
     it("has no full-screen button where the browser has no full screen", () => {

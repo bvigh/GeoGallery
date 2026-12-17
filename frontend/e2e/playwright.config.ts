@@ -30,7 +30,7 @@ export default defineConfig({
   },
   projects: [
     { name: "setup", testMatch: /auth\.setup\.ts$/ },
-    { name: "e2e", testMatch: /.*\.e2e\.ts$/, testIgnore: /(sharing|challenge|saved-slideshow)\.e2e\.ts$/, dependencies: ["setup"] },
+    { name: "e2e", testMatch: /.*\.e2e\.ts$/, testIgnore: /(sharing|challenge|saved-slideshow|subtitles)\.e2e\.ts$/, dependencies: ["setup"] },
     // After every other spec, never beside them: it shares alice's gps.jpg with bob, whose
     // empty-library spec must not see it, and uploads the file the upload spec expects to be new.
     { name: "sharing", testMatch: /sharing\.e2e\.ts$/, dependencies: ["e2e"] },
@@ -41,5 +41,7 @@ export default defineConfig({
     // with bob, whose library the empty-library spec expects empty and whose map the sharing spec
     // counts.
     { name: "saved-slideshow", testMatch: /saved-slideshow\.e2e\.ts$/, dependencies: ["challenge"] },
+    // After the saved slideshow spec, for the same reason: it shares two of alice's videos with bob.
+    { name: "subtitles", testMatch: /subtitles\.e2e\.ts$/, dependencies: ["saved-slideshow"] },
   ],
 });

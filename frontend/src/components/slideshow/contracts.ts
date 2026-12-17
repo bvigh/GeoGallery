@@ -113,8 +113,9 @@ export interface ShowEngineOptions {
   startIndex: number;
   startMuted: boolean;
   reducedMotion: boolean;
-  // Every change of state, synchronously, with the new state.
-  onState(state: ShowState): void;
+  // Every change of state, synchronously, with the new state, and the <video> of the entry on show
+  // once it is on the stage (for the subtitles over it), null for a photo.
+  onState(state: ShowState, video: HTMLVideoElement | null): void;
   // Once on every change of entry (fraction 0) and on every frame while a slide runs or a failure
   // notice counts. fraction: 0..1 of the entry. nowMs: the frame's timestamp.
   onProgress(index: number, fraction: number, nowMs: number): void;

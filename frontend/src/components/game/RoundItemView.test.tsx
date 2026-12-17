@@ -5,14 +5,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import { RoundItemView } from "@/components/game/RoundItemView";
 import { SPHERE_HINT } from "@/components/viewer/ViewerHeader";
-import { stubMediaPlayback, withVideoSound } from "@/components/viewer/viewerTestUtils";
+import {
+  fakeCue,
+  stubMediaPlayback,
+  stubTextTracks,
+  textTrack,
+  trackModes,
+  withVideoSound,
+} from "@/components/viewer/viewerTestUtils";
 import { ITEM_NOT_SHARED, type RoundItemState } from "@/lib/challenge";
 import { BACK_DEPTH_KEY } from "@/lib/history";
 import type { ChallengeRoundResult, OrientationKeyframe } from "@/types";
 
 vi.mock("@/api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api/client")>();
-  return { ...actual, api: { getKeyframes: vi.fn() } };
+  return { ...actual, api: { getKeyframes: vi.fn(), listSubtitles: vi.fn(), subtitlesUrl: actual.api.subtitlesUrl } };
 });
 
 interface SphereProps {
@@ -22,6 +29,7 @@ interface SphereProps {
   initialPitch?: number | null;
   initialFov?: number | null;
   keyframes?: OrientationKeyframe[];
+  subtitlesOf?: string;
 }
 
 // The 360° viewers need WebGL (their own tests have a fake renderer). Here they are stand-ins that
@@ -45,7 +53,7 @@ vi.mock("@/components/viewer/Video360", () => ({
   },
 }));
 
-const mockApi = api as unknown as Record<"getKeyframes", ReturnType<typeof vi.fn>>;
+const mockApi = api as unknown as Record<"getKeyframes" | "listSubtitles", ReturnType<typeof vi.fn>>;
 
 const URL = "https://s3.example/media/abc";
 
@@ -103,6 +111,7 @@ describe("RoundItemView", () => {
     spheres.video = null;
     window.history.replaceState(null, "", "/game/c1");
     mockApi.getKeyframes.mockResolvedValue([]);
+    mockApi.listSubtitles.mockResolvedValue([]);
   });
 
   afterEach(async () => {
@@ -201,6 +210,41 @@ describe("RoundItemView", () => {
       const video = dialog("Round 1's video").querySelector("video")!;
       expect(video.muted).toBe(startMuted);
       expect(video.autoplay).toBe(true);
+    });
+
+    describe("subtitles", () => {
+      it("are shown on a flat video: the round is over, so they give nothing away", async () => {
+        const stub = stubTextTracks();
+        mockApi.listSubtitles.mockResolvedValue([{ language: "en", cues: 1, updated_at: "v1" }]);
+        const { unmount } = renderView({
+          mediaType: "video",
+          state: shown(result({ media_type: "video", media_id: "v9" })),
+        });
+        const view = dialog("Round 1's video");
+        const video = view.querySelector("video")!;
+        await waitFor(() => expect(trackModes(video)).toBe("en:showing"));
+        expect(mockApi.listSubtitles).toHaveBeenCalledExactlyOnceWith("v9", expect.any(AbortSignal));
+        act(() => textTrack(video, "en").due(fakeCue("Hello")));
+        // Above the video's own controls.
+        expect(within(view).getByTestId("subtitles")).toHaveClass("bottom-16");
+        expect(within(view).getByTestId("subtitles")).toHaveTextContent("Hello");
+        unmount();
+        stub.restore();
+      });
+
+      it("are given to the 360° viewer", () => {
+        renderView({
+          mediaType: "video_360",
+          state: shown(result({ media_type: "video_360", media_id: "v9" })),
+        });
+        expect(spheres.video).toMatchObject({ subtitlesOf: "v9" });
+      });
+
+      it("are not asked for a photo", async () => {
+        renderView();
+        await settle();
+        expect(mockApi.listSubtitles).not.toHaveBeenCalled();
+      });
     });
 
     it("draws nothing of the answer or the guesses over the item: its title and Close alone", () => {

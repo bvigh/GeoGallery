@@ -7,6 +7,7 @@ import { ApiError, api } from "@/api/client";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import {
   drawnTransform,
+  fakeCue,
   fakeGL,
   pointer,
   rendered,
@@ -14,11 +15,15 @@ import {
   resetRendered,
   stubLayout,
   stubPointerCapture,
+  stubTextTracks,
+  textTrack,
+  trackModes,
   withVideoSound,
 } from "@/components/viewer/viewerTestUtils";
 import { AUTO_TURN_RAD_PER_S, autoFlatPath, flatTransform, flatViewAt } from "@/lib/cameraPath";
 import { BACK_DEPTH_KEY } from "@/lib/history";
 import { GALLERY_SETTINGS, PAUSED_PREFIX, PLAYING, PRESS_PLAY, SHOW_ENDED } from "@/lib/slideshow";
+import { chooseSubtitles } from "@/lib/subtitles";
 import { browserTimeZone, formatInstant } from "@/lib/time";
 import { listenVideoKeys } from "@/lib/videoKeys";
 import { toTransform } from "@/lib/zoom";
@@ -39,12 +44,18 @@ import {
 // preloader, slides, bar, notices and map. A test steps the frames and the clock, lets each image
 // load and makes each video report what a browser would.
 
-// Every helper of the API the show reached for. It may ask for URLs and keyframes, nothing else.
+// Every helper of the API the show reached for. It may ask for URLs, keyframes and subtitles,
+// nothing else.
 const apiUsed = vi.hoisted(() => new Set<string>());
 
 vi.mock("@/api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api/client")>();
-  const helpers: Record<string, unknown> = { getMediaUrl: vi.fn(), getKeyframes: vi.fn() };
+  const helpers: Record<string, unknown> = {
+    getMediaUrl: vi.fn(),
+    getKeyframes: vi.fn(),
+    listSubtitles: vi.fn(),
+    subtitlesUrl: actual.api.subtitlesUrl,
+  };
   const recorded = new Proxy(helpers, {
     get(target, name) {
       if (typeof name === "string") apiUsed.add(name);
@@ -99,6 +110,7 @@ vi.mock("react-leaflet", () => ({
 
 const getMediaUrl = vi.mocked(api.getMediaUrl);
 const getKeyframes = vi.mocked(api.getKeyframes);
+const listSubtitles = vi.mocked(api.listSubtitles);
 
 const url = (id: string) => `https://s3.example/${id}`;
 const IDENTITY = "translate(0px, 0px) scale(1)";
@@ -138,6 +150,7 @@ beforeEach(() => {
   unstubCapture = stubPointerCapture();
   getMediaUrl.mockImplementation(async (id) => url(id));
   getKeyframes.mockResolvedValue([]);
+  listSubtitles.mockResolvedValue([]);
   apiUsed.clear();
 });
 
@@ -1131,7 +1144,7 @@ describe("SlideshowPlayer", () => {
       expect(screen.queryByTestId("map")).not.toBeInTheDocument();
     });
 
-    it("asks the server for media URLs and keyframes only, in a whole show", async () => {
+    it("asks the server for media URLs, keyframes and subtitles only, in a whole show", async () => {
       const show = [
         photo("reykjavik", {}, { lat: 64.1, lng: -21.9 }),
         makeEntry("drive", { media_type: "video_360", lat: 63.4, lng: -19 }),
@@ -1154,7 +1167,7 @@ describe("SlideshowPlayer", () => {
       expect(root()).toHaveAttribute("data-phase", "ended");
 
       expect(line()).toBe("64.1,-21.9 63.4,-19 47.5,19.05");
-      expect([...apiUsed].sort()).toEqual(["getKeyframes", "getMediaUrl"]);
+      expect([...apiUsed].sort()).toEqual(["getKeyframes", "getMediaUrl", "listSubtitles"]);
       expect(getMediaUrl.mock.calls.map(([id]) => id).sort()).toEqual(["budapest", "drive", "reykjavik"]);
       expect(getKeyframes).toHaveBeenCalledWith("drive");
     });
@@ -1471,6 +1484,199 @@ describe("SlideshowPlayer", () => {
       setVideoTime(video, 10, true);
       await clock.frame();
       expect(counter()).toBe("2 / 2");
+    });
+  });
+
+  describe("subtitles", () => {
+    let stub: ReturnType<typeof stubTextTracks>;
+    const overlay = () => within(root()).queryByTestId("subtitles");
+    const captions = () => within(bar()).queryByRole("button", { name: /subtitles/i, hidden: true });
+
+    // Each item's languages; an item that is not named has none.
+    function serveSubtitles(languages: Record<string, string[]>) {
+      listSubtitles.mockImplementation(async (id) =>
+        (languages[id] ?? []).map((language) => ({ language, cues: 1, updated_at: "v1" })),
+      );
+    }
+
+    // Steps to a video that is next, whose first frame arrives.
+    async function stepToVideo(id: string) {
+      loadVideo(videoOf(id));
+      await settle();
+      press("ArrowRight");
+      await settle();
+      return videoOf(id);
+    }
+
+    beforeEach(() => {
+      stub = stubTextTracks();
+    });
+
+    afterEach(() => {
+      cleanup();
+      act(() => chooseSubtitles(undefined));
+      stub.restore();
+    });
+
+    it("are drawn by the show over its stage, of the video on it", async () => {
+      serveSubtitles({ a: ["en", "hu"] });
+      const { video } = await openOnVideo([clip("a"), photo("b")]);
+      await settle();
+      // No browser controls, no browser drawing.
+      expect(trackModes(video)).toBe("en:hidden hu:disabled");
+      act(() => textTrack(video, "en").due(fakeCue("Hello")));
+      expect(overlay()).toHaveTextContent("Hello");
+      // Beside the stage, which a fade and an entry's camera path move: over the bar's band in the
+      // DOM, and under the map, which a mouse can enlarge over them.
+      expect(stage()).not.toContainElement(overlay());
+      expect(overlay()).toHaveClass("z-[900]", "pointer-events-none");
+      expect(bar().compareDocumentPosition(overlay()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      // The cue goes with its video.
+      press("ArrowRight");
+      await settle();
+      expect(overlay()).not.toBeInTheDocument();
+      expect(video.querySelectorAll("track")).toHaveLength(0);
+    });
+
+    it("are drawn the same way over a 360° video", async () => {
+      serveSubtitles({ drive: ["en"] });
+      const { video } = await openOnVideo([sphereClip("drive"), photo("b")]);
+      await settle();
+      expect(trackModes(video)).toBe("en:hidden");
+      act(() => textTrack(video, "en").due(fakeCue("Look left")));
+      expect(overlay()).toHaveTextContent("Look left");
+      expect(stage()).not.toContainElement(overlay());
+    });
+
+    it("follow the show over its two video elements, each with its own entry's alone", async () => {
+      serveSubtitles({ a: ["en"], b: ["hu"], c: ["en", "de"] });
+      const { video: first } = await openOnVideo([clip("a"), clip("b"), clip("c")]);
+      await settle();
+      expect(trackModes(first)).toBe("en:hidden");
+
+      const second = await stepToVideo("b");
+      expect(second).not.toBe(first);
+      expect(trackModes(second)).toBe("hu:hidden");
+      expect(first.querySelectorAll("track")).toHaveLength(0);
+
+      // The first element again, with another video and that one's tracks.
+      const third = await stepToVideo("c");
+      expect(third).toBe(first);
+      expect(trackModes(third)).toBe("en:hidden de:disabled");
+      expect([...third.querySelectorAll("track")].map((t) => t.getAttribute("src"))).toEqual([
+        expect.stringContaining("/media/c/subtitles/en"),
+        expect.stringContaining("/media/c/subtitles/de"),
+      ]);
+      expect(second.querySelectorAll("track")).toHaveLength(0);
+    });
+
+    it("are asked for as their video comes on show, and never for a photo", async () => {
+      await open([photo("a"), clip("b"), sphere("c")]);
+      expect(listSubtitles).not.toHaveBeenCalled();
+      await stepToVideo("b");
+      expect(listSubtitles).toHaveBeenCalledExactlyOnceWith("b", expect.any(AbortSignal));
+      press("ArrowRight");
+      await settle();
+      expect(counter()).toBe("3 / 3");
+      expect(listSubtitles).toHaveBeenCalledTimes(1);
+    });
+
+    it("are changed by C and by the bar's button, and the choice goes along to the next video", async () => {
+      serveSubtitles({ a: ["en", "hu"], b: ["en", "hu"] });
+      const { video } = await openOnVideo([clip("a"), clip("b")]);
+      await settle();
+      expect(captions()).toHaveAccessibleName("Subtitles: English");
+
+      // Not left to the browser.
+      expect(press("c")).toBe(false);
+      expect(trackModes(video)).toBe("en:disabled hu:hidden");
+      expect(captions()).toHaveAccessibleName("Subtitles: Hungarian");
+      expect(overlay()).toHaveTextContent("Subtitles: Hungarian");
+
+      const next = await stepToVideo("b");
+      expect(trackModes(next)).toBe("en:disabled hu:hidden");
+      // What was said of the one before is not said of this one.
+      expect(overlay()).toHaveTextContent("");
+
+      fireEvent.click(captions()!);
+      expect(trackModes(next)).toBe("en:disabled hu:disabled");
+      expect(captions()).toHaveAccessibleName("Subtitles: off");
+      // The show plays on.
+      expect(root()).toHaveAttribute("data-paused", "");
+    });
+
+    it("have a button in the bar from the first video with any, which then stays in its place", async () => {
+      serveSubtitles({ b: ["en"] });
+      await open([photo("a"), clip("b"), photo("c")]);
+      expect(captions()).not.toBeInTheDocument();
+      // C is the page's where there is nothing to change.
+      expect(press("c")).toBe(true);
+
+      await stepToVideo("b");
+      expect(captions()).toHaveAccessibleName("Subtitles: English");
+      expect(captions()).not.toHaveAttribute("aria-disabled");
+
+      press("ArrowRight");
+      await settle();
+      expect(counter()).toBe("3 / 3");
+      expect(captions()).toHaveAccessibleName("No subtitles");
+      expect(captions()).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(captions()!);
+      expect(press("c")).toBe(true);
+
+      // And is of use again on the way back.
+      press("ArrowLeft");
+      await settle();
+      expect(captions()).toHaveAccessibleName("Subtitles: English");
+    });
+
+    it("bring the bar back on C, whose button shows what is on now", async () => {
+      serveSubtitles({ a: ["en"] });
+      await openOnVideo([clip("a"), photo("b")]);
+      await clock.advance(3100);
+      expect(bar()).toHaveClass("opacity-0");
+      press("c");
+      expect(bar()).not.toHaveClass("opacity-0");
+      expect(captions()).toHaveAccessibleName("Subtitles: off");
+    });
+
+    it("leave C to a dialog that is open over the show", async () => {
+      serveSubtitles({ a: ["en", "hu"] });
+      const { video } = await openOnVideo([clip("a"), photo("b")], {
+        beside: (
+          <Dialog open>
+            <DialogContent>
+              <DialogTitle>Albums</DialogTitle>
+              <DialogDescription>Pick some</DialogDescription>
+            </DialogContent>
+          </Dialog>
+        ),
+      });
+      await settle();
+      expect(press("c")).toBe(true);
+      expect(trackModes(video)).toBe("en:hidden hu:disabled");
+    });
+
+    it("stay clear of the map, whatever size the viewer gives it", async () => {
+      serveSubtitles({ a: ["en"] });
+      const located = makeEntry("a", { media_type: "video", lat: 47.5, lng: 19.05 });
+      await openOnVideo([located, photo("b")]);
+      await settle();
+      const map = (name: string) => fireEvent.click(within(root()).getByRole("button", { name }));
+      // Beside the small map where there is room for both, and above it on a phone.
+      expect(overlay()).toHaveClass("lg:pr-[19.5rem]", "bottom-[calc(7rem+max(30vw,8.5rem))]");
+      map("Enlarge map");
+      expect(overlay()).toHaveClass("lg:pr-[37.5rem]", "bottom-[calc(7rem+55vh)]");
+      map("Hide map");
+      expect(overlay()).toHaveClass("sm:px-24", "bottom-[9.75rem]");
+    });
+
+    it("stand right above the bar in a show without a map", async () => {
+      serveSubtitles({ a: ["en"] });
+      await openOnVideo([clip("a"), photo("b")]);
+      await settle();
+      expect(overlay()).toHaveClass("bottom-[6.5rem]", "sm:bottom-16", "short:bottom-16");
     });
   });
 

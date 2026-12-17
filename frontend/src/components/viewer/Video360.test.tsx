@@ -2,11 +2,14 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { OrientationKeyframe } from "@/types";
+import { api } from "@/api/client";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { chooseSubtitles } from "@/lib/subtitles";
 import { VideoSoundContext } from "@/lib/videoSound";
 import Video360 from "./Video360";
 import { shortToCameraFov } from "./sphereMath";
 import {
+  fakeCue,
   fakeGL,
   manualFrames,
   pinch,
@@ -16,8 +19,15 @@ import {
   resetRendered,
   stubLayout,
   stubPointerCapture,
+  stubTextTracks,
+  textTrack,
+  trackModes,
   wheel,
 } from "./viewerTestUtils";
+
+vi.mock("@/api/client", () => ({
+  api: { listSubtitles: vi.fn(), subtitlesUrl: (id: string, t: { language: string }) => `/${id}/${t.language}` },
+}));
 
 // jsdom has no WebGL. The rest of three.js runs for real.
 vi.mock("three", async (importOriginal) => {
@@ -523,6 +533,94 @@ describe("Video360", () => {
       now += 1100;
       frames.run();
       expect(capture().yaw).toBeCloseTo(dragged, 6);
+    });
+  });
+
+  describe("subtitles", () => {
+    const listSubtitles = api.listSubtitles as unknown as Mock;
+    let stub: ReturnType<typeof stubTextTracks>;
+
+    beforeEach(() => {
+      stub = stubTextTracks();
+      listSubtitles.mockReset().mockResolvedValue([
+        { language: "en", cues: 1, updated_at: "v1" },
+        { language: "hu", cues: 1, updated_at: "v1" },
+      ]);
+    });
+
+    afterEach(() => {
+      cleanup();
+      act(() => chooseSubtitles(undefined));
+      stub.restore();
+    });
+
+    const overlay = () => screen.queryByTestId("subtitles");
+
+    it("lie over the picture, not in the sphere, so they stay in sight however the view turns", async () => {
+      const { canvas } = renderVideo({ subtitlesOf: "m1" });
+      await act(async () => {});
+      expect(listSubtitles).toHaveBeenCalledExactlyOnceWith("m1", expect.any(AbortSignal));
+      // No browser draws anything for a video that is not on the page.
+      expect(trackModes(video)).toBe("en:hidden hu:disabled");
+      act(() => textTrack(video, "en").due(fakeCue("Look left")));
+      expect(overlay()).toHaveTextContent("Look left");
+      expect(overlay()).toHaveClass("pointer-events-none", "absolute", "bottom-3");
+      // Over the canvas's own box, above the control bar.
+      expect(canvas.parentElement!.parentElement).toContainElement(overlay());
+      expect(screen.getByRole("slider", { name: "Seek" }).parentElement).not.toContainElement(overlay());
+    });
+
+    it("are changed by a button in the control bar and by C, in the WebGL context there is", async () => {
+      renderVideo({ subtitlesOf: "m1" });
+      const before = video;
+      const button = await screen.findByRole("button", { name: "Subtitles: English" });
+      expect(button).toHaveClass("touch:h-11", "touch:w-11");
+      fireEvent.click(button);
+      expect(trackModes(video)).toBe("en:disabled hu:hidden");
+      expect(button).toHaveAccessibleName("Subtitles: Hungarian");
+      expect(fireEvent.keyDown(document.body, { key: "c", code: "KeyC" })).toBe(false);
+      expect(button).toHaveAccessibleName("Subtitles: off");
+      expect(video).toBe(before);
+      expect(rendered.peak).toBe(1);
+      expect(rendered.log).toEqual([]);
+    });
+
+    it("are drawn in the host's slot, and leave C to a view over it", async () => {
+      const slot = document.body.appendChild(document.createElement("div"));
+      renderVideo({ subtitlesOf: "m1", subtitleSlot: slot, subtitleKeys: false });
+      await act(async () => {});
+      act(() => textTrack(video, "en").due(fakeCue("Look left")));
+      expect(slot).toHaveTextContent("Look left");
+      expect(fireEvent.keyDown(document.body, { key: "c", code: "KeyC" })).toBe(true);
+      expect(trackModes(video)).toBe("en:hidden hu:disabled");
+      slot.remove();
+    });
+
+    it("follow the player to the next video", async () => {
+      const { rerender } = render(<Video360 url="https://s3.example/a" onClose={() => {}} contained subtitlesOf="m1" />);
+      await act(async () => {});
+      const first = video;
+      listSubtitles.mockResolvedValue([{ language: "hu", cues: 1, updated_at: "v1" }]);
+      rerender(<Video360 url="https://s3.example/b" onClose={() => {}} contained subtitlesOf="m2" />);
+      await act(async () => {});
+      expect(video).not.toBe(first);
+      expect(first.querySelectorAll("track")).toHaveLength(0);
+      expect(trackModes(video)).toBe("hu:hidden");
+    });
+
+    it("are none, and add nothing to the bar, on a video without them", async () => {
+      listSubtitles.mockResolvedValue([]);
+      renderVideo({ subtitlesOf: "m1" });
+      await act(async () => {});
+      expect(overlay()).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /subtitles/i })).not.toBeInTheDocument();
+    });
+
+    it("are not asked for without an item, as in a Game round: what is said could give the place away", async () => {
+      renderVideo();
+      await act(async () => {});
+      expect(listSubtitles).not.toHaveBeenCalled();
+      expect(video.querySelectorAll("track")).toHaveLength(0);
     });
   });
 

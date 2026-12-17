@@ -156,6 +156,8 @@ func TestSharing_MemberCannotWriteSharedMedia(t *testing.T) {
 		{"update location", http.MethodPatch, "/api/media/" + f.mediaA + "/location", `{"lat":1,"lng":2}`},
 		{"update view settings", http.MethodPatch, "/api/media/" + f.mediaA + "/view-settings", `{"initial_yaw":45}`},
 		{"replace keyframes", http.MethodPut, "/api/media/" + f.mediaA + "/keyframes", `[{"time":1,"yaw":0,"pitch":0,"fov":90}]`},
+		{"store subtitles", http.MethodPut, "/api/media/" + f.mediaA + "/subtitles/en", srtOf("Not yours")},
+		{"delete subtitles", http.MethodDelete, "/api/media/" + f.mediaA + "/subtitles/en", ""},
 		{"delete media", http.MethodDelete, "/api/media/" + f.mediaA, ""},
 		{"set capture time", http.MethodPatch, "/api/media/" + f.mediaA + "/taken-at",
 			`{"wall":"2024-05-02T13:00:00","zone":"Europe/Budapest"}`},
