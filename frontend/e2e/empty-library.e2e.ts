@@ -4,10 +4,14 @@ import { authFile } from "./support";
 test.use({ storageState: authFile("bob") });
 
 test("a new user starts with an empty map, an empty library and no game rounds", async ({ page }) => {
-  const media = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/media");
+  // The request that ran to its end. In development React mounts the page twice (StrictMode), and
+  // the first mount's request is aborted, on a busy machine sometimes after its headers came: that
+  // response has no body to read.
+  const media = page.waitForEvent("requestfinished", (r) => new URL(r.url()).pathname === "/api/media");
   await page.goto("/");
-  expect((await media).status()).toBe(200);
-  expect(await (await media).json()).toEqual([]);
+  const response = (await (await media).response())!;
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toEqual([]);
   await expect(page.locator(".leaflet-container")).toBeVisible();
   await expect(page.locator(".leaflet-marker-icon")).toHaveCount(0);
 
