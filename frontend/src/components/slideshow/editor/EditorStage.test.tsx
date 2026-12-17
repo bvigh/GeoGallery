@@ -14,6 +14,7 @@ import {
   stubVideos,
 } from "@/components/slideshow/slideshowTestUtils";
 import {
+  drawnTransform,
   fakeGL,
   pointer,
   rendered,
@@ -157,7 +158,7 @@ function readyKeyframes(entry: EditorEntry | null): ItemKeyframes {
 // The frame the entry is drawn in, named for its item.
 const frameOf = (name: string) => screen.getByRole("group", { name });
 
-// What the flat slide writes for this view in this frame, for a picture of this size.
+// Where the flat slide draws this view in this frame, for a picture of this size (drawnTransform).
 function transformIn(frame: HTMLElement, view: Readonly<FlatView>, natural: Size = PHOTO_SIZE): string {
   return toTransform(flatTransform(view, natural, { width: frame.clientWidth, height: frame.clientHeight }));
 }
@@ -286,9 +287,9 @@ describe("EditorStage with a flat photo", () => {
     expect([frame.clientWidth, frame.clientHeight]).toEqual([600, 450]);
 
     // The whole picture, and no automatic zoom: ten seconds later it is where it was.
-    expect(img.style.transform).toBe(transformIn(frame, STILL_FLAT));
+    expect(drawnTransform(img)).toBe(transformIn(frame, STILL_FLAT));
     await clock.advance(10_000, 100);
-    expect(img.style.transform).toBe(transformIn(frame, STILL_FLAT));
+    expect(drawnTransform(img)).toBe(transformIn(frame, STILL_FLAT));
     // A photo never gets will-change.
     expect(img.style.willChange).toBe("");
   });
@@ -302,7 +303,7 @@ describe("EditorStage with a flat photo", () => {
     const frame = frameOf("photo, May 12, 2024");
     expect([frame.clientWidth, frame.clientHeight]).toEqual([800, 450]);
     const img = frame.querySelector("img")!;
-    expect(img.style.transform).toBe(transformIn(frame, flatViewAt(FLAT_PATH, 0)!));
+    expect(drawnTransform(img)).toBe(transformIn(frame, flatViewAt(FLAT_PATH, 0)!));
 
     // Eight seconds in eighty steps of a tenth, said as the time on screen.
     const playhead = screen.getByRole("slider", { name: "Playhead" });
@@ -315,10 +316,10 @@ describe("EditorStage with a flat photo", () => {
     fireEvent.change(playhead, { target: { value: "20" } });
     expect(playhead).toHaveAttribute("aria-valuetext", "2 s of 8 s");
     await clock.frame();
-    expect(img.style.transform).toBe(transformIn(frame, flatViewAt(FLAT_PATH, 0.25)!));
+    expect(drawnTransform(img)).toBe(transformIn(frame, flatViewAt(FLAT_PATH, 0.25)!));
     // Nothing plays it on the stage: it stays where the playhead is.
     await clock.advance(5_000, 100);
-    expect(img.style.transform).toBe(transformIn(frame, flatViewAt(FLAT_PATH, 0.25)!));
+    expect(drawnTransform(img)).toBe(transformIn(frame, flatViewAt(FLAT_PATH, 0.25)!));
     // Moving along a path, a photo still gets no will-change.
     expect(img.style.willChange).toBe("");
   });
@@ -340,19 +341,19 @@ describe("EditorStage with a flat photo", () => {
     const stored = motion as FlatKeyframe[];
     expect(stored).toEqual([{ t: 0, x: expect.closeTo(0.5, 6), y: expect.closeTo(0.5, 6), zoom: expect.closeTo(1.25, 6) }]);
     expect(announce).toHaveBeenCalledTimes(1);
-    expect(img.style.transform).toBe(transformIn(frame, stored[0]));
+    expect(drawnTransform(img)).toBe(transformIn(frame, stored[0]));
 
     // The editor renders the entry with it: the same picture, nothing loaded again.
     show({ entry: { ...entry, motion: stored } });
     await clock.frame();
     expect(frame.querySelector("img")).toBe(img);
-    expect(img.style.transform).toBe(transformIn(frame, stored[0]));
+    expect(drawnTransform(img)).toBe(transformIn(frame, stored[0]));
 
     // Clear path: the whole picture again.
     show({ entry: { ...entry, motion: null } });
     await clock.frame();
     expect(frame.querySelector("img")).toBe(img);
-    expect(img.style.transform).toBe(transformIn(frame, STILL_FLAT));
+    expect(drawnTransform(img)).toBe(transformIn(frame, STILL_FLAT));
     expect(media.images).toHaveLength(1);
   });
 
@@ -365,24 +366,24 @@ describe("EditorStage with a flat photo", () => {
     const at = (path: FlatKeyframe[], t: number) => transformIn(frame, flatViewAt(path, t)!);
     fireEvent.keyDown(frame, { key: "+" });
     await clock.frame();
-    expect(img.style.transform).not.toBe(at(FLAT_PATH, 0));
+    expect(drawnTransform(img)).not.toBe(at(FLAT_PATH, 0));
 
     act(() => pathStage()!.goTo(0.5));
     // Drawn before the next frame, on the path: the look is over.
-    expect(img.style.transform).toBe(at(FLAT_PATH, 0.5));
+    expect(drawnTransform(img)).toBe(at(FLAT_PATH, 0.5));
     expect(pathStage()!.view()).toEqual({ kind: "flat", view: flatViewAt(FLAT_PATH, 0.5) });
     expect(pathStage()!.time()).toBe(0.5);
     expect(screen.getByRole("slider", { name: "Playhead" })).toHaveAttribute("aria-valuetext", "2.5 s of 5 s");
     await clock.advance(1000, 100);
-    expect(img.style.transform).toBe(at(FLAT_PATH, 0.5));
+    expect(drawnTransform(img)).toBe(at(FLAT_PATH, 0.5));
 
     // A store or a keyframe's update gives the path it just dispatched: the stage is on it before
     // the editor renders the entry with it, and stays there after.
     act(() => pathStage()!.goTo(1, OTHER_FLAT_PATH));
-    expect(img.style.transform).toBe(at(OTHER_FLAT_PATH, 1));
+    expect(drawnTransform(img)).toBe(at(OTHER_FLAT_PATH, 1));
     show({ entry: { ...entry, motion: OTHER_FLAT_PATH } });
     await clock.frame();
-    expect(img.style.transform).toBe(at(OTHER_FLAT_PATH, 1));
+    expect(drawnTransform(img)).toBe(at(OTHER_FLAT_PATH, 1));
     expect(screen.getByRole("slider", { name: "Playhead" })).toHaveAttribute("aria-valuetext", "5 s of 5 s");
   });
 
@@ -425,7 +426,7 @@ describe("EditorStage with a flat photo", () => {
     await settle();
     expect(screen.getByRole("slider", { name: "Playhead" })).toHaveAttribute("aria-valuetext", "0 s of 5 s");
     const frame = frameOf("photo, May 12, 2024");
-    expect(frame.querySelector("img")!.style.transform).toBe(transformIn(frame, flatViewAt(OTHER_FLAT_PATH, 0)!));
+    expect(drawnTransform(frame.querySelector("img")!)).toBe(transformIn(frame, flatViewAt(OTHER_FLAT_PATH, 0)!));
     expect(pathStage()).toMatchObject({ entryKey: b.key, ready: true });
     expect(pathStage()!.time()).toBe(0);
   });
@@ -515,7 +516,7 @@ describe("EditorStage with a photo, flat or 360°", () => {
           view: { x: expect.closeTo(0.5, 6), y: expect.closeTo(0.5, 6), zoom: expect.closeTo(1.25, 6) },
         });
         await clock.frame();
-        expect(frame.querySelector("img")!.style.transform).toBe(
+        expect(drawnTransform(frame.querySelector("img")!)).toBe(
           transformIn(frame, (pathStage()!.view() as { view: FlatView }).view),
         );
       } else {
@@ -1180,7 +1181,7 @@ describe("EditorStage with a flat video", () => {
 
     loadVideo(video, { duration: 20, ...VIDEO_SIZE });
     await clock.frame();
-    expect(video.style.transform).toBe(transformIn(frame, STILL_FLAT, VIDEO_SIZE));
+    expect(drawnTransform(video)).toBe(transformIn(frame, STILL_FLAT, VIDEO_SIZE));
     expect(screen.getByRole("slider", { name: "Clip end" })).toHaveAttribute("aria-valuenow", "20");
 
     // A tap or a click on the frame never plays it: Space, the clip editor and its timeline do.
@@ -1215,7 +1216,7 @@ describe("EditorStage with a flat video", () => {
     expect(fireEvent.keyDown(frame, { key: "+" })).toBe(true);
     await clock.frame();
     expect(pathStage()!.view()).toEqual({ kind: "flat", view: STILL_FLAT });
-    expect(video.style.transform).toBe(transformIn(frame, STILL_FLAT, VIDEO_SIZE));
+    expect(drawnTransform(video)).toBe(transformIn(frame, STILL_FLAT, VIDEO_SIZE));
   });
 
   it("says that the browser cannot decode its picture", async () => {
@@ -1286,7 +1287,7 @@ describe("EditorStage's preview shape", () => {
     expect(screen.getByRole("radio", { name: "9:16" })).toBeChecked();
     expect(size()).toEqual([253, 450]);
     // The next entry's slide draws in that frame from its first frame on.
-    expect(frame().querySelector("img")!.style.transform).toBe(transformIn(frame(), flatViewAt(FLAT_PATH, 0)!));
+    expect(drawnTransform(frame().querySelector("img")!)).toBe(transformIn(frame(), flatViewAt(FLAT_PATH, 0)!));
 
     show({ entry: b, hidden: true });
     await settle();

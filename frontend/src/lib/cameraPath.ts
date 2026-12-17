@@ -183,7 +183,7 @@ export function spherePathOf(motion: CameraPath | null | undefined): SphereKeyfr
 }
 
 // Where an element laid out like ZoomableImage's (filling the viewport, object-fit: contain,
-// transform-origin 0 0) goes for this view; pass the result to zoom.ts's toTransform.
+// transform-origin 0 0) goes for this view; pass the result to zoom.ts's placement.
 // The zoom is kept within MIN_FLAT_ZOOM..MAX_FLAT_ZOOM (1 when it is not finite) and a centre
 // that is not finite is the middle. The pan is clamped as a drag's is: an axis where the zoomed
 // picture is larger than the screen shows no empty edge, an axis where it is smaller is centred,

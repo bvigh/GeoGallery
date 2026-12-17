@@ -1,6 +1,7 @@
 import { createRef } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { drawnTransform } from "./viewerTestUtils";
 import { DOUBLE_TAP_MS, ZoomableImage, type ZoomableImageHandle } from "./ZoomableImage";
 
 // jsdom has no layout. The container is a 400 x 300 box at (10, 20) on the page; the image is
@@ -67,9 +68,9 @@ function drag(el: Element, from: [number, number], to: [number, number], pointer
   up(el, to[0], to[1], pointerType);
 }
 
+// Where the photo is drawn, however large it is laid out.
 function transformOf(img: HTMLImageElement) {
-  const m = /translate\((-?[\d.e-]+)px, (-?[\d.e-]+)px\) scale\(([\d.e-]+)\)/.exec(img.style.transform);
-  if (!m) return { x: 0, y: 0, scale: 1 };
+  const m = /translate\((-?[\d.e-]+)px, (-?[\d.e-]+)px\) scale\(([\d.e-]+)\)/.exec(drawnTransform(img))!;
   return { x: Number(m[1]), y: Number(m[2]), scale: Number(m[3]) };
 }
 
@@ -101,7 +102,9 @@ describe("ZoomableImage", () => {
     expect(img).toHaveAttribute("src", "https://s3.example/a.jpg");
     expect(img).toHaveAttribute("draggable", "false");
     expect(img).toHaveAttribute("crossorigin", "anonymous");
-    expect(img).toHaveClass("object-contain", "select-none");
+    // max-w-none: Tailwind's base styles hold an <img> to its box's width, which would undo the
+    // larger layout of a zoomed photo.
+    expect(img).toHaveClass("object-contain", "select-none", "max-w-none");
     expect(img.style.transformOrigin).toBe("0 0");
     expect(img.parentElement).toHaveClass("absolute", "inset-0", "touch-none", "bg-black");
   });
@@ -402,16 +405,112 @@ describe("ZoomableImage", () => {
     expectTransform(img, { scale: 2, x: 0, y: -100 });
   });
 
-  it("sets will-change only while moving", () => {
-    const { img, box } = setup();
-    down(box, 150, 150, "touch", 1);
-    expect(img.style.willChange).toBe("transform");
-    up(box, 150, 150, "touch", 1);
-    expect(img.style.willChange).toBe("");
+  // Chromium draws a photo with an HDR gain map in pieces, and where the transform enlarges it the
+  // joins show as dark lines across it (zoom.ts's layoutFactor).
+  describe("the layout", () => {
+    // How large the photo is laid out, and whether it has a layer of its own.
+    const layoutOf = (img: HTMLImageElement) => {
+      expect(img.style.height).toBe(img.style.width);
+      return { size: img.style.width, willChange: img.style.willChange };
+    };
+    const ownScale = (img: HTMLImageElement) => Number(/scale\((.+)\)$/.exec(img.style.transform)![1]);
+    const zoomIn = (box: Element, deltaY = -100) =>
+      fireEvent.wheel(box, { deltaY, ctrlKey: true, clientX: 200 + LEFT, clientY: 150 + TOP });
 
-    fireEvent.wheel(box, { deltaY: -100, clientX: 200 + LEFT, clientY: 150 + TOP });
-    expect(img.style.willChange).toBe("transform");
-    elapse(1000);
-    expect(img.style.willChange).toBe("");
+    it("grows with the zoom at rest, so that the transform never enlarges the photo", () => {
+      const { img, box } = setup();
+      expect(layoutOf(img)).toEqual({ size: "100%", willChange: "" });
+      const sizes = new Set<string>();
+      for (let i = 0; i < 25; i++) {
+        zoomIn(box, -10);
+        expect(ownScale(img)).toBeLessThanOrEqual(1);
+        expect(layoutOf(img).willChange).toBe("");
+        sizes.add(img.style.width);
+      }
+      // As far as this photo zooms, 4 times its fit.
+      expect(transformOf(img).scale).toBeCloseTo(4);
+      expect([...sizes]).toEqual(["200%", "400%"]);
+    });
+
+    it("is the box's, on a layer of its own, only while a finger moves the photo", () => {
+      const { img, box } = setup();
+      zoomIn(box);
+      expect(layoutOf(img)).toEqual({ size: "200%", willChange: "" });
+      expectTransform(img, { scale: 2, x: -200, y: -150 });
+
+      down(box, 150, 150, "touch");
+      expect(layoutOf(img)).toEqual({ size: "100%", willChange: "transform" });
+      // In the same place.
+      expectTransform(img, { scale: 2, x: -200, y: -150 });
+      move(box, 190, 150, "touch");
+      expect(layoutOf(img)).toEqual({ size: "100%", willChange: "transform" });
+      expectTransform(img, { scale: 2, x: -160, y: -150 });
+
+      up(box, 190, 150, "touch");
+      expect(layoutOf(img)).toEqual({ size: "200%", willChange: "" });
+      expectTransform(img, { scale: 2, x: -160, y: -150 });
+    });
+
+    it("stays as it is under a mouse drag, which needs no layer", () => {
+      const { img, box } = setup();
+      zoomIn(box);
+      down(box, 150, 150, "mouse");
+      expect(layoutOf(img)).toEqual({ size: "200%", willChange: "" });
+      move(box, 190, 150, "mouse");
+      expect(layoutOf(img)).toEqual({ size: "200%", willChange: "" });
+      expectTransform(img, { scale: 2, x: -160, y: -150 });
+      up(box, 190, 150, "mouse");
+      expect(layoutOf(img)).toEqual({ size: "200%", willChange: "" });
+    });
+
+    it("is the box's while the photo moves by itself, and grows once it has arrived", () => {
+      const { img, box } = setup();
+      tap(box, 200, 150, "mouse");
+      tap(box, 200, 150, "mouse");
+      expect(layoutOf(img)).toEqual({ size: "100%", willChange: "transform" });
+      expect(img.style.transition).toContain("transform");
+      expectTransform(img, { scale: 2.5, x: -300, y: -225 });
+
+      elapse(1000);
+      expect(layoutOf(img)).toEqual({ size: "400%", willChange: "" });
+      // Put there at once: the change of layout is no move.
+      expect(img.style.transition).toBe("");
+      expectTransform(img, { scale: 2.5, x: -300, y: -225 });
+    });
+
+    it("is not left on a layer when a new photo comes while a finger is down", () => {
+      const { img, box, rerender } = setup();
+      zoomIn(box);
+      down(box, 150, 150, "touch");
+      expect(layoutOf(img)).toEqual({ size: "100%", willChange: "transform" });
+      // The gesture is dropped with the photo it was on, so the finger's lift ends nothing.
+      rerender("https://s3.example/b.jpg");
+      up(box, 150, 150, "touch");
+      expect(layoutOf(img)).toEqual({ size: "100%", willChange: "" });
+      zoomIn(box);
+      expect(layoutOf(img)).toEqual({ size: "200%", willChange: "" });
+    });
+
+    it("starts a move by itself from where the photo is, at the size it moves at", () => {
+      const { img, box, ref } = setup();
+      zoomIn(box);
+      expect(layoutOf(img).size).toBe("200%");
+      // A browser starts a transition from the style it last computed, so that has to be the photo
+      // where it is, at its box's size, before the transition is set. Reading offsetWidth computes it.
+      const computed: object[] = [];
+      Object.defineProperty(img, "offsetWidth", {
+        configurable: true,
+        get() {
+          const { width, transform, transition } = img.style;
+          computed.push({ width, transform, transition });
+          return 400;
+        },
+      });
+      act(() => ref.current!.reset());
+      expect(computed).toEqual([{ width: "100%", transform: "translate(-200px, -150px) scale(2)", transition: "" }]);
+      expect(img.style.transition).toContain("transform");
+      expect(layoutOf(img)).toEqual({ size: "100%", willChange: "transform" });
+      expectTransform(img, { scale: 1, x: 0, y: 0 });
+    });
   });
 });

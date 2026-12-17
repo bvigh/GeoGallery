@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import { api } from "@/api/client";
 import { catchMedia, loadVideo, setVideoTime, settle, showClock, stubImages, stubVideos } from "@/components/slideshow/slideshowTestUtils";
-import { rendered, resetRendered, stubPointerCapture } from "@/components/viewer/viewerTestUtils";
+import { drawnTransform, rendered, resetRendered, stubPointerCapture } from "@/components/viewer/viewerTestUtils";
 import { pathFromItemKeyframes } from "@/lib/pathEdit";
 import type {
   FlatKeyframe,
@@ -371,11 +371,11 @@ describe("the camera path in the editor", () => {
       await stageReady(kind);
       const sentence = pathSentence();
       const picture = () => frame().querySelector<HTMLElement>(kind === "video" ? "video" : "img")!;
-      const transforms = [picture().style.transform];
+      const transforms = [drawnTransform(picture())];
       // The picture moved in the frame, as the slide writes it on the next frame.
       async function expectMoved() {
         await clock.frame();
-        const transform = picture().style.transform;
+        const transform = drawnTransform(picture());
         expect(transform).not.toBe(transforms[transforms.length - 1]);
         transforms.push(transform);
       }

@@ -180,3 +180,33 @@ export function swipeDirection(dx: number, dy: number): SwipeDirection | null {
 export function toTransform(state: ZoomState): string {
   return `translate(${state.x}px, ${state.y}px) scale(${state.scale})`;
 }
+
+// How many times the size of its box a photo is laid out at this scale, for its transform to scale
+// it back down: the smallest power of two that is no less than the scale. The transform then never
+// enlarges the photo, and a moving one gets a new layout only as it passes a power of two.
+//
+// For Chromium on a GPU, which draws a photo with an HDR gain map (Ultra HDR, as many phones take
+// them) in pieces: in each tile it rasters, it cuts the photo at a whole pixel of the <img>'s own
+// layout, up to one such pixel short of the tile's edge. The next tile overlaps the last screen
+// pixel there, which hides the cut unless the transform enlarges the layout's pixels. Where it did,
+// the cuts showed as thin dark lines across the photo (docs/slideshow.md, Step 1).
+//
+// Only for a photo without a compositor layer of its own, so not under will-change or a transition:
+// a browser may draw such a layer at its whole layout size, as Safari does. That is also why the
+// factor is no larger than it has to be.
+export function layoutFactor(scale: number): number {
+  let factor = 1;
+  while (factor < scale) factor *= 2;
+  return factor;
+}
+
+// How a picture is put where state has it: its width and height, as a share of its box's, and its
+// transform. The same place and size on screen whatever the factor.
+export interface Placement {
+  size: string;
+  transform: string;
+}
+
+export function placement(state: ZoomState, factor = 1): Placement {
+  return { size: `${100 * factor}%`, transform: toTransform({ ...state, scale: state.scale / factor }) };
+}

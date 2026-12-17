@@ -18,11 +18,12 @@ import {
   fitRect,
   isInsideImage,
   isZoomed,
+  layoutFactor,
   maxScale,
   midpoint,
   pinch,
+  placement,
   swipeDirection,
-  toTransform,
   wheelZoomFactor,
   zoomAt,
   type Point,
@@ -129,6 +130,8 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
   const pendingTapRef = useRef<PendingTap | null>(null);
   const outsideTapRef = useRef(false);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Between startMoving and stopMoving: the photo has a compositor layer of its own.
+  const movingRef = useRef(false);
   const callbacksRef = useRef({ onSwipe, onTap, onZoomChange });
   callbacksRef.current = { onSwipe, onTap, onZoomChange };
 
@@ -150,16 +153,31 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
     return { x: e.clientX - g.left, y: e.clientY - g.top };
   }
 
-  // will-change only while moving: a layer that keeps it is not re-rasterized after a zoom,
-  // so the zoomed image would stay blurry.
+  // Puts the photo where zoomRef has it: laid out at its box's size on a layer of its own, else
+  // larger (layoutFactor), so that no lines show across an HDR photo.
+  function place(img: HTMLImageElement) {
+    const state = zoomRef.current;
+    const { size, transform } = placement(state, movingRef.current ? 1 : layoutFactor(state.scale));
+    img.style.width = size;
+    img.style.height = size;
+    img.style.transform = transform;
+  }
+
+  // will-change only while a finger or an animation moves the photo, which keeps that smooth on a
+  // phone. No longer than that: a layer that keeps it is not re-rasterized after a zoom, so the
+  // zoomed image would stay blurry. A mouse drag and the wheel do without it: the photo is drawn
+  // anew for every move, which is as smooth on a computer and stays sharp and free of lines.
   function startMoving() {
     const img = imgRef.current;
     if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
     settleTimerRef.current = null;
-    if (img) img.style.willChange = "transform";
+    if (!img || movingRef.current) return;
+    movingRef.current = true;
+    img.style.willChange = "transform";
+    place(img);
   }
 
-  // later: after an animation, or once a wheel has been still for a moment.
+  // later: after an animation.
   function stopMoving(later: boolean) {
     const img = imgRef.current;
     if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
@@ -167,8 +185,10 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
     if (!img) return;
     const settle = () => {
       settleTimerRef.current = null;
+      movingRef.current = false;
       img.style.willChange = "";
       img.style.transition = "";
+      place(img);
     };
     if (later) settleTimerRef.current = setTimeout(settle, ANIMATION_MS + 50);
     else settle();
@@ -177,12 +197,17 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
   function commit(state: ZoomState, animate = false) {
     // A pinch or wheel ending a hair above fit snaps to it, so "not zoomed" is always exact.
     const next = isZoomed(state) ? state : IDENTITY;
-    zoomRef.current = next;
     const img = imgRef.current;
+    if (img && animate) {
+      startMoving();
+      // A transition starts from the style the browser last computed, and only the transform has one:
+      // without this the photo would jump as its size changed under it.
+      void img.offsetWidth;
+    }
+    zoomRef.current = next;
     if (img) {
-      if (animate) startMoving();
       img.style.transition = animate ? `transform ${ANIMATION_MS}ms ease-out` : "";
-      img.style.transform = toTransform(next);
+      place(img);
       if (animate) stopMoving(true);
     }
     const now = isZoomed(next);
@@ -244,6 +269,8 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
     gestureRef.current = newGesture();
     setDragging(false);
     commit(IDENTITY, animate);
+    // A gesture dropped here never ends, so its layer ends now; an animation ends its own.
+    if (!animate) stopMoving(false);
   }
 
   useImperativeHandle(ref, () => ({ reset: () => reset(true) }));
@@ -272,9 +299,7 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
       const state = zoomRef.current;
       const factor = wheelZoomFactor(e.deltaY, e.deltaMode, e.ctrlKey, geo.viewport.height);
       const next = zoomAt(state, local(e, geo), clampScale(state.scale * factor, geo.max));
-      startMoving();
       commit(clampPan(next, geo.viewport, geo.content));
-      stopMoving(true);
     }
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
@@ -319,7 +344,7 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
       g.multi = false;
       g.secondTap = takePendingTap(p);
       g.pointers.set(e.pointerId, p);
-      startMoving();
+      if (e.pointerType !== "mouse") startMoving();
       if (isZoomed(zoomRef.current)) setDragging(true);
       return;
     }
@@ -431,7 +456,7 @@ export const ZoomableImage = forwardRef<ZoomableImageHandle, ZoomableImageProps>
         draggable={false}
         onLoad={reclamp}
         onDragStart={(e) => e.preventDefault()}
-        className="absolute inset-0 h-full w-full select-none object-contain [-webkit-touch-callout:none]"
+        className="absolute inset-0 h-full w-full max-w-none select-none object-contain [-webkit-touch-callout:none]"
         style={{ transformOrigin: "0 0" }}
       />
     </div>

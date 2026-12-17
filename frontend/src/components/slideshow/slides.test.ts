@@ -2,6 +2,7 @@ import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import {
+  drawnTransform,
   fakeGL,
   pointer,
   rendered,
@@ -153,6 +154,7 @@ function drag(canvas: Element) {
   pointer(canvas, "pointerup", 1, 300, 200);
 }
 
+// Where a picture is drawn for a view on the stage as it is now (drawnTransform).
 function expected(view: { x: number; y: number; zoom: number }, natural: { width: number; height: number } | null) {
   return toTransform(flatTransform(view, natural, { width: size.w, height: size.h }));
 }
@@ -193,7 +195,11 @@ describe("createSlide", () => {
     it("shows the prepared <img> itself, filling the layer, with nothing drawn yet", () => {
       const { img, slide } = photoSlide();
       expect([...slide.layer.children]).toEqual([img]);
-      expect(img.className).toBe("pointer-events-none absolute inset-0 h-full w-full select-none object-contain");
+      // max-w-none: Tailwind's base styles hold an <img> to its box's width, which would undo the
+      // larger layout of a zoomed photo.
+      expect(img.className).toBe(
+        "pointer-events-none absolute inset-0 h-full w-full max-w-none select-none object-contain",
+      );
       expect(img.style.transformOrigin).toBe("0 0");
       expect(img.style.transform).toBe("");
       expect(img.getAttribute("src")).toBe(PHOTO_URL);
@@ -202,26 +208,61 @@ describe("createSlide", () => {
     it.each([0, 0.5, 1])("is where the automatic path of its position has it at t = %s", (t) => {
       const { img, slide } = photoSlide({ index: 3 });
       slide.frame(t, 16);
-      expect(img.style.transform).toBe(expected(flatViewAt(autoFlatPath(3), t)!, { width: 4000, height: 3000 }));
+      expect(drawnTransform(img)).toBe(expected(flatViewAt(autoFlatPath(3), t)!, { width: 4000, height: 3000 }));
     });
 
     it("moves through the slide: closer at one end, the whole picture at the other", () => {
       // Position 3 zooms out, position 0 in.
       const out = photoSlide({ index: 3 });
       out.slide.frame(0, 16);
-      expect(out.img.style.transform).not.toBe(IDENTITY);
+      expect(drawnTransform(out.img)).not.toBe(IDENTITY);
       out.slide.frame(1, 16);
-      expect(out.img.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(out.img)).toBe(IDENTITY);
 
       const into = photoSlide({ index: 0 });
       into.slide.frame(0, 16);
-      expect(into.img.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(into.img)).toBe(IDENTITY);
       into.slide.frame(1, 16);
-      expect(into.img.style.transform).toMatch(/scale\(1\.12\)$/);
+      expect(drawnTransform(into.img)).toMatch(/scale\(1\.12\)$/);
     });
 
-    // With will-change, Chromium scaled the <img>'s raster tiles as it moved, and on some GPUs
-    // their joins showed as lines across the photo (docs/slideshow.md, Step 1).
+    // Chromium draws a photo with an HDR gain map in pieces, and where the transform enlarges it
+    // the joins show as dark lines across it (zoom.ts's layoutFactor).
+    it("is laid out larger the closer it is, so that its transform never enlarges it", () => {
+      const path: FlatKeyframe[] = [
+        { t: 0, x: 0.5, y: 0.5, zoom: 1 },
+        { t: 1, x: 0.3, y: 0.6, zoom: 16 },
+      ];
+      const { img, slide } = photoSlide({}, makeEntry("a", {}, { motion: path }));
+      const layouts: string[] = [];
+      for (let i = 0; i <= 100; i++) {
+        slide.frame(i / 100, 16);
+        expect(drawnTransform(img)).toBe(expected(flatViewAt(path, i / 100)!, { width: 4000, height: 3000 }));
+        expect(Number(/scale\((.+)\)$/.exec(img.style.transform)![1])).toBeLessThanOrEqual(1);
+        expect(img.style.height).toBe(img.style.width);
+        if (img.style.width !== layouts[layouts.length - 1]) layouts.push(img.style.width);
+      }
+      // A new layout only where the zoom passes a power of two, not on every frame.
+      expect(layouts).toEqual(["100%", "200%", "400%", "800%", "1600%"]);
+    });
+
+    it("is laid out anew even where its transform reads the same", () => {
+      // The stage's shape, so twice its size at its top left corner needs no pan: scale(1) both times.
+      const path: FlatKeyframe[] = [
+        { t: 0, x: 0.5, y: 0.5, zoom: 1 },
+        { t: 1, x: 0, y: 0, zoom: 2 },
+      ];
+      const { img, slide } = photoSlide({}, makeEntry("a", {}, { motion: path }), image({ width: 1600, height: 900 }));
+      slide.frame(0, 16);
+      expect([img.style.width, img.style.transform]).toEqual(["100%", IDENTITY]);
+      slide.frame(1, 16);
+      expect([img.style.width, img.style.transform]).toEqual(["200%", IDENTITY]);
+      slide.frame(0, 16);
+      expect([img.style.width, img.style.transform]).toEqual(["100%", IDENTITY]);
+    });
+
+    // On a layer of its own it could not be laid out larger than the stage, and an HDR photo would
+    // show lines (docs/slideshow.md, Step 1).
     it("never asks for a layer of its own, however it moves, and drops one left on its <img>", () => {
       const path: FlatKeyframe[] = [
         { t: 0, x: 0.5, y: 0.5, zoom: 1 },
@@ -270,14 +311,14 @@ describe("createSlide", () => {
       const { img, slide } = photoSlide({ index: 0 });
       const closer = flatViewAt(autoFlatPath(0), 1)!;
       slide.frame(1, 0);
-      const landscape = img.style.transform;
+      const landscape = drawnTransform(img);
       expect(landscape).toBe(expected(closer, { width: 4000, height: 3000 }));
 
       size.w = 450;
       size.h = 800;
       slide.frame(1, 0);
-      expect(img.style.transform).toBe(expected(closer, { width: 4000, height: 3000 }));
-      expect(img.style.transform).not.toBe(landscape);
+      expect(drawnTransform(img)).toBe(expected(closer, { width: 4000, height: 3000 }));
+      expect(drawnTransform(img)).not.toBe(landscape);
     });
 
     it("counts the whole stage as the picture until it knows the picture's size", () => {
@@ -285,22 +326,22 @@ describe("createSlide", () => {
       const img = image(null);
       const { slide } = photoSlide({}, makeEntry("a", {}, { motion: path }), img);
       slide.frame(0, 0);
-      expect(img.style.transform).toBe(expected(path[0], null));
+      expect(drawnTransform(img)).toBe(expected(path[0], null));
 
       own(img, "naturalWidth", 3000);
       own(img, "naturalHeight", 4000);
       slide.frame(0, 0);
-      expect(img.style.transform).toBe(expected(path[0], { width: 3000, height: 4000 }));
-      expect(img.style.transform).not.toBe(expected(path[0], null));
+      expect(drawnTransform(img)).toBe(expected(path[0], { width: 3000, height: 4000 }));
+      expect(drawnTransform(img)).not.toBe(expected(path[0], null));
     });
 
     it("never fails and has no look to end", () => {
       const { img, slide } = photoSlide();
       slide.frame(0.5, 16);
-      const before = img.style.transform;
+      const before = drawnTransform(img);
       slide.endLook();
       slide.frame(0.5, 16);
-      expect(img.style.transform).toBe(before);
+      expect(drawnTransform(img)).toBe(before);
       expect(slide.failure()).toBeNull();
     });
   });
@@ -312,7 +353,7 @@ describe("createSlide", () => {
       expect(video.style.transformOrigin).toBe("0 0");
       for (const seconds of [0, 3.2, 9]) {
         slide.frame(seconds, 16);
-        expect(video.style.transform).toBe(IDENTITY);
+        expect(drawnTransform(video)).toBe(IDENTITY);
       }
       expect(video.style.willChange).toBe("");
     });
@@ -326,15 +367,17 @@ describe("createSlide", () => {
       const natural = { width: 1920, height: 1080 };
 
       slide.frame(0, 16);
-      expect(video.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(video)).toBe(IDENTITY);
       // Half way in seconds: the centre half way, the zoom at its geometric middle.
       slide.frame(5, 16);
-      expect(video.style.transform).toBe(expected({ x: 0.375, y: 0.625, zoom: 2 }, natural));
-      expect(video.style.transform).not.toBe(IDENTITY);
+      expect(drawnTransform(video)).toBe(expected({ x: 0.375, y: 0.625, zoom: 2 }, natural));
+      expect(drawnTransform(video)).not.toBe(IDENTITY);
       // Past its last keyframe the path holds.
       slide.frame(12, 16);
-      expect(video.style.transform).toBe(expected({ x: 0.25, y: 0.75, zoom: 4 }, natural));
+      expect(drawnTransform(video)).toBe(expected({ x: 0.25, y: 0.75, zoom: 4 }, natural));
       expect(video.style.willChange).toBe("transform");
+      // Drawn as one picture, on a layer of its own: as large as the stage however close it is.
+      expect([video.style.width, video.style.height]).toEqual(["100%", "100%"]);
     });
 
     it("never plays, pauses, mutes or loads the video", () => {
@@ -358,13 +401,13 @@ describe("createSlide", () => {
       ];
       const first = videoSlide(makeEntry("v", { media_type: "video" }, { motion: path }));
       first.slide.frame(10, 16);
-      expect(first.video.style.transform).not.toBe(IDENTITY);
+      expect(drawnTransform(first.video)).not.toBe(IDENTITY);
       first.slide.dispose();
 
       const second = videoSlide(makeEntry("w", { media_type: "video" }), first.video);
       expect(first.video.style.willChange).toBe("");
       second.slide.frame(0, 0);
-      expect(first.video.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(first.video)).toBe(IDENTITY);
     });
   });
 
@@ -373,7 +416,7 @@ describe("createSlide", () => {
       const { img, slide } = photoSlide({ index: 3, reducedMotion: true });
       for (const t of [0, 0.5, 1]) {
         slide.frame(t, 16);
-        expect(img.style.transform).toBe(IDENTITY);
+        expect(drawnTransform(img)).toBe(IDENTITY);
       }
       expect(img.style.willChange).toBe("");
     });
@@ -385,9 +428,9 @@ describe("createSlide", () => {
       ];
       const { img, slide } = photoSlide({ reducedMotion: true }, makeEntry("a", {}, { motion: path }));
       slide.frame(0, 16);
-      expect(img.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(img)).toBe(IDENTITY);
       slide.frame(1, 16);
-      expect(img.style.transform).toBe("translate(-400px, -225px) scale(2)");
+      expect(drawnTransform(img)).toBe("translate(-400px, -225px) scale(2)");
     });
   });
 
@@ -791,7 +834,7 @@ describe("createSlide", () => {
       fakeGL.fail = true;
       const { img, slide } = photoSlide();
       slide.frame(0, 0);
-      expect(img.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(img)).toBe(IDENTITY);
     });
 
     it("tries again for the next 360° slide", () => {
@@ -870,7 +913,7 @@ describe("createSlide", () => {
     it("takes a flat slide's layer away and the <img> out of it, with its src", () => {
       const { img, slide } = photoSlide();
       slide.frame(0.5, 16);
-      const transform = img.style.transform;
+      const transform = drawnTransform(img);
 
       slide.dispose();
       expect(stage.childElementCount).toBe(0);
@@ -880,7 +923,7 @@ describe("createSlide", () => {
       // A second call does nothing, and a frame no longer touches the element.
       slide.dispose();
       slide.frame(1, 16);
-      expect(img.style.transform).toBe(transform);
+      expect(drawnTransform(img)).toBe(transform);
     });
 
     it("leaves a flat video as it is: not paused, not loaded, its src kept", () => {
@@ -986,8 +1029,8 @@ describe("edit (the editor)", () => {
       const near: FlatView = { x: 0.05, y: 0.5, zoom: 1.5 };
       const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: [{ t: 0, ...near }] }));
       slide.frame(0, 0);
-      expect(img.style.transform).toBe(expected({ ...near, x: 4 / 9 }, NATURAL));
-      expect(img.style.transform).toBe("translate(-150px, -112.5px) scale(1.5)");
+      expect(drawnTransform(img)).toBe(expected({ ...near, x: 4 / 9 }, NATURAL));
+      expect(drawnTransform(img)).toBe("translate(-150px, -112.5px) scale(1.5)");
       expect(flatView(slide)).toEqual(near);
     });
 
@@ -1016,24 +1059,24 @@ describe("edit (the editor)", () => {
       flatView(slide).x = 0;
       expect(flatView(slide)).toEqual(framed);
       slide.frame(0.5, 0);
-      expect(img.style.transform).toBe(expected(framed, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(framed, NATURAL));
     });
 
     it("draws a look on the next frame and holds it through frames without playing time", () => {
       const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
       slide.frame(0.5, 0);
-      const onPath = img.style.transform;
+      const onPath = drawnTransform(img);
       expect(onPath).toBe(expected(HALF_WAY, NATURAL));
 
       editOf(slide).look({ kind: "flat", view: framed });
-      expect(img.style.transform).toBe(onPath);
+      expect(drawnTransform(img)).toBe(onPath);
       expect(flatView(slide)).toEqual(framed);
       slide.frame(0.5, 0);
-      expect(img.style.transform).toBe(expected(framed, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(framed, NATURAL));
       // At any time, as long as no playing time passes.
       for (const t of [0, 0.25, 1]) {
         slide.frame(t, 0);
-        expect(img.style.transform).toBe(expected(framed, NATURAL));
+        expect(drawnTransform(img)).toBe(expected(framed, NATURAL));
       }
       expect(flatView(slide)).toEqual(framed);
     });
@@ -1047,23 +1090,23 @@ describe("edit (the editor)", () => {
       const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
       editOf(slide).look({ kind: "flat", view: framed });
       slide.frame(0.5, 0);
-      expect(img.style.transform).toBe(expected(framed, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(framed, NATURAL));
 
       end(slide);
       expect(flatView(slide)).toEqual(HALF_WAY);
       slide.frame(0.5, 0);
-      expect(img.style.transform).toBe(expected(HALF_WAY, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(HALF_WAY, NATURAL));
     });
 
     it("draws the path in the frame with playing time itself, not the look that frame ends", () => {
       const { img, slide } = photoSlide(EDITOR, makeEntry("a", {}, { motion: path }));
       editOf(slide).look({ kind: "flat", view: framed });
       slide.frame(0.25, 0);
-      expect(img.style.transform).toBe(expected(framed, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(framed, NATURAL));
 
       // Playing starts: its first frame is on the path, never one frame more of the look.
       slide.frame(0.5, 16);
-      expect(img.style.transform).toBe(expected(HALF_WAY, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(HALF_WAY, NATURAL));
     });
 
     it("ignores a look of the other kind, also while it holds one", () => {
@@ -1072,13 +1115,13 @@ describe("edit (the editor)", () => {
       slide.frame(0.5, 0);
       edit.look({ kind: "sphere", view: { yaw: 1, pitch: 0.2, fov: 60 } });
       slide.frame(0.5, 0);
-      expect(img.style.transform).toBe(expected(HALF_WAY, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(HALF_WAY, NATURAL));
       expect(flatView(slide)).toEqual(HALF_WAY);
 
       edit.look({ kind: "flat", view: framed });
       edit.look({ kind: "sphere", view: { yaw: 1, pitch: 0.2, fov: 60 } });
       slide.frame(0.5, 0);
-      expect(img.style.transform).toBe(expected(framed, NATURAL));
+      expect(drawnTransform(img)).toBe(expected(framed, NATURAL));
       expect(flatView(slide)).toEqual(framed);
     });
 
@@ -1087,27 +1130,27 @@ describe("edit (the editor)", () => {
       const edit = editOf(slide);
       const layer = slide.layer;
       slide.frame(5, 0);
-      expect(video.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(video)).toBe(IDENTITY);
 
       edit.setPath(videoPath, null);
-      expect(video.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(video)).toBe(IDENTITY);
       expect(flatView(slide)).toEqual(HALF_WAY);
       slide.frame(5, 0);
-      expect(video.style.transform).toBe(expected(HALF_WAY, VIDEO_NATURAL));
+      expect(drawnTransform(video)).toBe(expected(HALF_WAY, VIDEO_NATURAL));
       expect([...stage.children]).toEqual([layer]);
       expect([...layer.children]).toEqual([video]);
 
       // A path of the other kind counts as none, as null does: the whole picture again.
       edit.setPath(spherePath, null);
       slide.frame(5, 0);
-      expect(video.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(video)).toBe(IDENTITY);
       expect(flatView(slide)).toEqual({ x: 0.5, y: 0.5, zoom: 1 });
       edit.setPath(videoPath, keyframes);
       slide.frame(5, 0);
-      expect(video.style.transform).toBe(expected(HALF_WAY, VIDEO_NATURAL));
+      expect(drawnTransform(video)).toBe(expected(HALF_WAY, VIDEO_NATURAL));
       edit.setPath(null, keyframes);
       slide.frame(5, 0);
-      expect(video.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(video)).toBe(IDENTITY);
     });
 
     it("gives a video a layer of its own only while a path of two keyframes or more moves it", () => {
@@ -1163,9 +1206,9 @@ describe("edit (the editor)", () => {
       for (const t of times) {
         made.slide.frame(t, 16);
         given.slide.frame(t, 16);
-        expect(given.el.style.transform).toBe(made.el.style.transform);
+        expect(drawnTransform(given.el)).toBe(drawnTransform(made.el));
       }
-      expect(made.el.style.transform).not.toBe(IDENTITY);
+      expect(drawnTransform(made.el)).not.toBe(IDENTITY);
       expect(given.el.style.willChange).toBe(made.el.style.willChange);
     });
 
@@ -1174,14 +1217,14 @@ describe("edit (the editor)", () => {
       first.slide.dispose();
       const second = videoSlide(makeEntry("w", { media_type: "video" }, { motion: videoPath }), first.video);
       second.slide.frame(5, 16);
-      const transform = first.video.style.transform;
+      const transform = drawnTransform(first.video);
 
       const edit = editOf(first.slide);
       edit.setPath(null, null);
       edit.look({ kind: "flat", view: framed });
       first.slide.frame(5, 0);
       expect(first.video.style.willChange).toBe("transform");
-      expect(first.video.style.transform).toBe(transform);
+      expect(drawnTransform(first.video)).toBe(transform);
     });
   });
 

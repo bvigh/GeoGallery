@@ -5,6 +5,7 @@ import * as THREE from "three";
 import type { Prepared } from "@/components/slideshow/contracts";
 import { makeEntry, showClock } from "@/components/slideshow/slideshowTestUtils";
 import {
+  drawnTransform,
   fakeGL,
   pointer,
   rendered,
@@ -137,7 +138,8 @@ const view360 = (view: SphereAngles) => ({ initial_yaw: view.yaw, initial_pitch:
 const spherePhotoEntry = (view = DEFAULT_VIEW) => makeEntry("s", { media_type: "photo_360", ...view360(view) });
 const sphereVideoEntry = (view = DEFAULT_VIEW) => makeEntry("sv", { media_type: "video_360", ...view360(view) });
 
-// The transform a flat picture of this size gets for this view on the stage as it is now.
+// Where a flat picture of this size is drawn for this view on the stage as it is now
+// (drawnTransform).
 function expected(view: FlatView, natural: Size = NATURAL): string {
   return toTransform(flatTransform(view, natural, { width: size.w, height: size.h }));
 }
@@ -240,7 +242,7 @@ describe("useStageSlide", () => {
 
       // Before any animation frame ran: the first is only asked for.
       expect(framesAsked()).toBe(1);
-      expect(prepared.el.style.transform).toBe(expected(HALF_WAY));
+      expect(drawnTransform(prepared.el)).toBe(expected(HALF_WAY));
       const [layer] = layers();
       expect([...stage.children]).toEqual([layer]);
       expect([...layer.children]).toEqual([prepared.el]);
@@ -270,12 +272,12 @@ describe("useStageSlide", () => {
       playhead.time = 0.5;
       const prepared = photo();
       mount({ prepared, entry: photoEntry() }, { path: PATH, own: null });
-      const before = prepared.el.style.transform;
+      const before = drawnTransform(prepared.el);
       size.w = 400;
       size.h = 600;
       expect(expected(HALF_WAY)).not.toBe(before);
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(HALF_WAY));
+      expect(drawnTransform(prepared.el)).toBe(expected(HALF_WAY));
 
       // A sphere is drawn on every frame too: a drag turns it while the clock stands still.
       cleanup();
@@ -312,12 +314,12 @@ describe("useStageSlide", () => {
       const view = mount({ prepared, entry: photoEntry() });
       const [layer] = layers();
       const handle = view.slide();
-      expect(prepared.el.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(prepared.el)).toBe(IDENTITY);
 
       view.pathRef.current = { path: PATH, own: null };
-      expect(prepared.el.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(prepared.el)).toBe(IDENTITY);
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(HALF_WAY));
+      expect(drawnTransform(prepared.el)).toBe(expected(HALF_WAY));
       expect(layers()).toEqual([layer]);
       expect([...layer.children]).toEqual([prepared.el]);
       expect(view.handleRef.current).toBe(handle);
@@ -325,7 +327,7 @@ describe("useStageSlide", () => {
       // No path: the whole picture again.
       view.pathRef.current = NO_PATH;
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(IDENTITY);
+      expect(drawnTransform(prepared.el)).toBe(IDENTITY);
     });
 
     it("is followed by a 360° slide in its one WebGL context, and none takes it back to the item's default view", async () => {
@@ -379,16 +381,16 @@ describe("useStageSlide", () => {
       const view = mount({ prepared, entry: photoEntry() }, { path: PATH, own: null });
       view.slide().look({ kind: "flat", view: FRAMED });
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
 
       view.pathRef.current = { ...view.pathRef.current };
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
 
       // Another path ends it.
       view.pathRef.current = { path: STILL, own: null };
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(STILL_VIEW));
+      expect(drawnTransform(prepared.el)).toBe(expected(STILL_VIEW));
     });
   });
 
@@ -401,15 +403,15 @@ describe("useStageSlide", () => {
       view.slide().look({ kind: "flat", view: FRAMED });
       expect(view.slide().view()).toEqual({ kind: "flat", view: FRAMED });
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
       // Paused, the author frames the picture for as long as they like.
       await clock.advance(10_000, 100);
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
 
       playhead.time = 0.25;
       await clock.frame();
       const there = flatViewAt(PATH, 0.25)!;
-      expect(prepared.el.style.transform).toBe(expected(there));
+      expect(drawnTransform(prepared.el)).toBe(expected(there));
       expect(view.slide().view()).toEqual({ kind: "flat", view: there });
     });
 
@@ -448,12 +450,12 @@ describe("useStageSlide", () => {
       const view = mount({ prepared, entry: videoEntry() }, { path: VIDEO_PATH, own: null });
       view.slide().look({ kind: "flat", view: FRAMED });
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED, VIDEO_NATURAL));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED, VIDEO_NATURAL));
 
       // A frame in which no time passed, so only the start can end the look.
       playhead.playing = true;
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(HALF_WAY, VIDEO_NATURAL));
+      expect(drawnTransform(prepared.el)).toBe(expected(HALF_WAY, VIDEO_NATURAL));
     });
 
     it("blends back to the path over a second once the clock starts, on a 360° slide, as the show resumes", async () => {
@@ -534,17 +536,17 @@ describe("useStageSlide", () => {
       const view = mount({ prepared, entry: photoEntry() }, path);
       view.slide().look({ kind: "flat", view: FRAMED });
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
 
       // As the stage's goTo moves the playhead, then snaps.
       playhead.time = 0.25;
       view.slide().snap(0.25);
       const there = flatViewAt(PATH, 0.25)!;
-      expect(prepared.el.style.transform).toBe(expected(there));
+      expect(drawnTransform(prepared.el)).toBe(expected(there));
       expect(view.slide().view()).toEqual({ kind: "flat", view: there });
       expect(view.pathRef.current).toBe(path);
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(there));
+      expect(drawnTransform(prepared.el)).toBe(expected(there));
 
       // The clock stands where the snap put it, so the next frame takes it for no seek: a look the
       // author takes right after it holds.
@@ -552,7 +554,7 @@ describe("useStageSlide", () => {
       view.slide().snap(0.75);
       view.slide().look({ kind: "flat", view: FRAMED });
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
     });
 
     it("puts a 360° slide at the time at once, with no blend from a look", async () => {
@@ -578,9 +580,9 @@ describe("useStageSlide", () => {
 
       // The playhead was not moved first.
       view.slide().snap(0.25);
-      expect(prepared.el.style.transform).toBe(expected(flatViewAt(PATH, 0.25)!));
+      expect(drawnTransform(prepared.el)).toBe(expected(flatViewAt(PATH, 0.25)!));
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(HALF_WAY));
+      expect(drawnTransform(prepared.el)).toBe(expected(HALF_WAY));
     });
 
     it("follows a path given with it from then on, written into the ref, so no frame takes it back", async () => {
@@ -592,16 +594,16 @@ describe("useStageSlide", () => {
       const next: StagePath = { path: STILL, own: null };
       view.slide().snap(0.5, next);
       expect(view.pathRef.current).toBe(next);
-      expect(prepared.el.style.transform).toBe(expected(STILL_VIEW));
+      expect(drawnTransform(prepared.el)).toBe(expected(STILL_VIEW));
 
       // The frames after it end no look: the slide follows that path already, and does when the
       // render writes it into the ref again as a new object of the same two.
       view.slide().look({ kind: "flat", view: FRAMED });
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
       view.pathRef.current = { path: next.path, own: next.own };
       await clock.frame();
-      expect(prepared.el.style.transform).toBe(expected(FRAMED));
+      expect(drawnTransform(prepared.el)).toBe(expected(FRAMED));
     });
 
     it("gives a 360° slide the path or keyframes it brings, in the same WebGL context", () => {
@@ -628,7 +630,7 @@ describe("useStageSlide", () => {
       view.pathRef.current = { path: STILL, own: null };
       playhead.time = 0;
       view.slide().snap(0);
-      expect(prepared.el.style.transform).toBe(expected(STILL_VIEW));
+      expect(drawnTransform(prepared.el)).toBe(expected(STILL_VIEW));
     });
 
     it("leaves the clock standing still, as goTo does: a seek right after it ends a look", async () => {
@@ -736,7 +738,7 @@ describe("useStageSlide", () => {
       const [layer] = layers();
       expect([...stage.children]).toEqual([layer]);
       expect([...layer.children]).toEqual([second.el]);
-      expect(second.el.style.transform).toBe(expected(HALF_WAY));
+      expect(drawnTransform(second.el)).toBe(expected(HALF_WAY));
       expect(view.handleRef.current).not.toBe(oldHandle);
       expect(view.result.current).toEqual({ failure: null, made: true });
 
