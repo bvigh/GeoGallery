@@ -437,6 +437,152 @@ func TestUpload_ReportsFailedFiles(t *testing.T) {
 	assert.Equal(t, []string{"b.jpg"}, resp.Failed)
 }
 
+// leavingClientStorage stores as mockUploadStorage does, but the client leaves during its first
+// upload: it cancels the request's context there, as nginx does when it stops waiting for the
+// answer. An upload on a context that is done fails, as the S3 client's does.
+type leavingClientStorage struct {
+	mockUploadStorage
+	leave context.CancelFunc
+}
+
+func (s *leavingClientStorage) Upload(ctx context.Context, key string, body io.Reader, size int64, ct string) error {
+	s.leave()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.mockUploadStorage.Upload(ctx, key, body, size, ct)
+}
+
+// contextSeen is what a call saw of its context as it was made: the handler ends its own context
+// when it returns.
+type contextSeen struct {
+	err      error
+	deadline time.Time
+	bounded  bool
+}
+
+func seeContext(ctx context.Context) contextSeen {
+	deadline, bounded := ctx.Deadline()
+	return contextSeen{err: ctx.Err(), deadline: deadline, bounded: bounded}
+}
+
+// albumInsertContextDB is uploadAlbumDB noting what the album insert saw of its context. The insert
+// fails on a context that is done, as pgx's does.
+type albumInsertContextDB struct {
+	*uploadAlbumDB
+	insert *contextSeen
+}
+
+func (d *albumInsertContextDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	seen := seeContext(ctx)
+	d.insert = &seen
+	if seen.err != nil {
+		return pgconn.CommandTag{}, seen.err
+	}
+	return d.uploadAlbumDB.Exec(ctx, sql, args...)
+}
+
+// A proxy that stops waiting for the answer cancels the request while its files are being stored.
+// The batch is finished all the same: every file stored, then the matcher, trip detection and the
+// album insert, each on a context the request's end did not cancel and uploadWorkTimeout bounds.
+func TestUpload_FinishesTheBatchWhenTheClientLeaves(t *testing.T) {
+	req, _ := uploadToAlbum(testAlbumID, "a.jpg", "b.jpg", "c.jpg")
+	reqCtx, leave := context.WithCancel(req.Context())
+	t.Cleanup(leave)
+	req = req.WithContext(reqCtx)
+
+	store := &leavingClientStorage{leave: leave}
+	db := &albumInsertContextDB{uploadAlbumDB: &uploadAlbumDB{member: true, added: 3}}
+	var followups []contextSeen
+	h := &MediaHandler{
+		db:        db,
+		registrar: &MediaRegistrar{db: &mockRegistrarDB{}, storage: store},
+		runMatcher: func(ctx context.Context, _ matcherDB, _ string, _ time.Duration, _ bool) error {
+			followups = append(followups, seeContext(ctx))
+			return ctx.Err()
+		},
+		runTripDetect: func(ctx context.Context, _ tripDetectDB, _ string, _ int) error {
+			followups = append(followups, seeContext(ctx))
+			return ctx.Err()
+		},
+	}
+
+	w := httptest.NewRecorder()
+	h.Upload(w, req)
+
+	require.ErrorIs(t, reqCtx.Err(), context.Canceled, "the client left")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp struct {
+		Uploaded   []string `json:"uploaded"`
+		Failed     []string `json:"failed"`
+		AlbumAdded int      `json:"album_added"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, []string{"a.jpg", "b.jpg", "c.jpg"}, resp.Uploaded)
+	assert.Empty(t, resp.Failed)
+	assert.Equal(t, 3, resp.AlbumAdded)
+	assert.Len(t, store.keys, 3, "every file reached the bucket")
+
+	require.Len(t, followups, 2, "the matcher, then trip detection")
+	require.NotNil(t, db.insert, "the album insert ran")
+	for _, seen := range []contextSeen{followups[0], followups[1], *db.insert} {
+		assert.NoError(t, seen.err)
+		require.True(t, seen.bounded, "bounded by uploadWorkTimeout")
+		assert.WithinDuration(t, time.Now().Add(uploadWorkTimeout), seen.deadline, time.Minute)
+	}
+}
+
+// stallingStorage holds every upload until its context ends, as a hung connection to S3 would.
+type stallingStorage struct {
+	mockUploadStorage
+	calls int
+}
+
+func (s *stallingStorage) Upload(ctx context.Context, _ string, _ io.Reader, _ int64, _ string) error {
+	s.calls++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A batch that runs past uploadWorkTimeout stops: the file in progress fails, and the rest are not
+// tried but reported failed with one log line, not with a "context deadline exceeded" each.
+func TestUpload_StopsAtItsTimeLimit(t *testing.T) {
+	orig := uploadWorkTimeout
+	uploadWorkTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { uploadWorkTimeout = orig })
+	logs := captureLogs(t)
+
+	store := &stallingStorage{}
+	matcherCalled := false
+	h := &MediaHandler{
+		registrar: &MediaRegistrar{db: &mockRegistrarDB{}, storage: store},
+		runMatcher: func(context.Context, matcherDB, string, time.Duration, bool) error {
+			matcherCalled = true
+			return nil
+		},
+		runTripDetect: noopTripDetect,
+	}
+
+	w := httptest.NewRecorder()
+	h.Upload(w, uploadFiles("a.jpg", "b.jpg", "c.jpg"))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp struct {
+		Uploaded []string `json:"uploaded"`
+		Failed   []string `json:"failed"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Empty(t, resp.Uploaded)
+	assert.Equal(t, []string{"a.jpg", "b.jpg", "c.jpg"}, resp.Failed)
+	// On a busy machine the limit can pass before a.jpg reaches the bucket.
+	assert.LessOrEqual(t, store.calls, 1, "no file is tried past the limit")
+	assert.False(t, matcherCalled, "nothing was stored")
+	out := logs.String()
+	assert.Equal(t, 1, strings.Count(out, `msg="upload: register media failed"`), "only the file in progress fails on its own:\n"+out)
+	assert.Equal(t, 1, strings.Count(out, `msg="upload: time limit reached, the remaining files were not stored"`), out)
+	assert.Contains(t, out, "handled=1 not_stored=2")
+}
+
 func TestUpload_WithoutAlbumIDLeavesResponseUnchanged(t *testing.T) {
 	db := &uploadAlbumDB{}
 	h := &MediaHandler{
