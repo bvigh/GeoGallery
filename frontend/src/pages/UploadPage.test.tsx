@@ -158,6 +158,39 @@ describe("UploadPage", () => {
     expect(screen.getByText("Uploaded 2 files, skipped 0, failed 0")).toBeInTheDocument();
   });
 
+  it("lists empty files as failed with the reason and never sends them", async () => {
+    mockApi.upload.mockResolvedValue({ uploaded: ["a.jpg"], skipped: [], failed: [] });
+    const { container } = render(<UploadPage />);
+    const a = new File(["a"], "a.jpg", { type: "image/jpeg" });
+    const empty = new File([], "broken-copy.jpg", { type: "image/jpeg" });
+    await userEvent.upload(mediaInput(container), [a, empty]);
+    await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+
+    expect(await screen.findByText("Uploaded 1 file, skipped 0, failed 1")).toBeInTheDocument();
+    expect(mockApi.upload).toHaveBeenCalledTimes(1);
+    const form = mockApi.upload.mock.calls[0][0] as FormData;
+    expect((form.getAll("files") as File[]).map((f) => f.name)).toEqual(["a.jpg"]);
+    expect(screen.getByText("broken-copy.jpg (empty file)")).toBeInTheDocument();
+  });
+
+  it("sends at most 400 photos a request, so the backend's form limit never refuses a batch", async () => {
+    mockApi.upload.mockImplementation(async (form: FormData) => ({
+      uploaded: (form.getAll("files") as File[]).map((f) => f.name),
+      skipped: [],
+      failed: [],
+    }));
+    const { container } = render(<UploadPage />);
+    // 1,000 photos of 1 byte: one request by size alone, which the backend refused as a whole.
+    const photos = Array.from({ length: 1000 }, (_, i) => new File(["x"], `p${i}.jpg`, { type: "image/jpeg" }));
+    await userEvent.upload(mediaInput(container), photos);
+    await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+
+    expect(await screen.findByText("Uploaded 1,000 files, skipped 0, failed 0")).toBeInTheDocument();
+    const sent = mockApi.upload.mock.calls.map((c) => c[0] as FormData);
+    expect(sent.map((form) => form.getAll("files").length)).toEqual([400, 400, 200]);
+    expect(sent.map((form) => form.getAll("file_mtime").length)).toEqual([400, 400, 200]);
+  });
+
   it("uploads into no album by default", async () => {
     mockApi.upload.mockResolvedValue({ uploaded: ["a.mp4"], album_added: 0 });
     const { container } = render(<UploadPage />);
