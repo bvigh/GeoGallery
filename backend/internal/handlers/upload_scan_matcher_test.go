@@ -437,6 +437,75 @@ func TestUpload_ReportsFailedFiles(t *testing.T) {
 	assert.Equal(t, []string{"b.jpg"}, resp.Failed)
 }
 
+// uploadBatch is a request shaped as the Upload page sends a batch: n files, each with its
+// file_mtime field.
+func uploadBatch(n int) *http.Request {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("photo-%04d.jpg", i)
+		fw, _ := mw.CreateFormFile("files", name)
+		fw.Write([]byte("fake-content-of-" + name))
+		mw.WriteField("file_mtime", "1344528288000")
+	}
+	mw.Close()
+	r := httptest.NewRequest(http.MethodPost, "/api/media/upload", &buf)
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	return withTestUser(r)
+}
+
+// The Upload page sends at most 400 files a batch (MAX_BATCH_FILES in
+// frontend/src/lib/uploadBatches.ts), two form parts each. Go's form reader takes at most 1,000
+// parts whatever the body's size, so such a batch must go through, and 501 files must be refused
+// before anything is stored. On the hosted server a batch of more than 500 small photos was
+// refused this way as a whole ("multipart: message too large").
+func TestUpload_FormPartLimit(t *testing.T) {
+	t.Run("the Upload page's largest batch", func(t *testing.T) {
+		store := &mockUploadStorage{}
+		h := &MediaHandler{
+			registrar:     &MediaRegistrar{db: &mockRegistrarDB{}, storage: store},
+			runMatcher:    noopMatcher,
+			runTripDetect: noopTripDetect,
+		}
+		w := httptest.NewRecorder()
+		h.Upload(w, uploadBatch(400))
+
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp struct {
+			Uploaded []string `json:"uploaded"`
+			Failed   []string `json:"failed"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Len(t, resp.Uploaded, 400)
+		assert.Empty(t, resp.Failed)
+		assert.Len(t, store.keys, 400)
+	})
+
+	t.Run("more than 1,000 parts", func(t *testing.T) {
+		logs := captureLogs(t)
+		reg := &mockRegistrarDB{}
+		store := &mockUploadStorage{}
+		matcherCalled := false
+		h := &MediaHandler{
+			registrar: &MediaRegistrar{db: reg, storage: store},
+			runMatcher: func(context.Context, matcherDB, string, time.Duration, bool) error {
+				matcherCalled = true
+				return nil
+			},
+			runTripDetect: noopTripDetect,
+		}
+		w := httptest.NewRecorder()
+		h.Upload(w, uploadBatch(501))
+
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+		assert.Contains(t, w.Body.String(), "too many parts in one upload")
+		assert.Empty(t, store.keys)
+		assert.Empty(t, reg.sqls)
+		assert.False(t, matcherCalled)
+		assert.Contains(t, logs.String(), `msg="upload: form has too many parts"`)
+	})
+}
+
 // leavingClientStorage stores as mockUploadStorage does, but the client leaves during its first
 // upload: it cancels the request's context there, as nginx does when it stops waiting for the
 // answer. An upload on a context that is done fails, as the S3 client's does.

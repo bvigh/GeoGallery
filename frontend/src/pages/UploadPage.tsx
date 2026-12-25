@@ -523,8 +523,12 @@ export function UploadPage() {
       skipped.push(...known.map((k) => k.file.name));
     }
 
+    // The server refuses an empty file, and its answer gives no reason: say it here, unsent.
+    const empty = albumGone ? [] : fresh.filter((f) => f.size === 0);
+    failedNames.push(...empty.map((f) => `${f.name} (empty file)`));
+
     // One request for everything would exceed the 4 GiB request limit (413), so send batches.
-    const { batches, tooLarge } = planUploadBatches(albumGone ? [] : fresh);
+    const { batches, tooLarge } = planUploadBatches(albumGone ? [] : fresh.filter((f) => f.size > 0));
     failedNames.push(...tooLarge.map((f) => `${f.name} (larger than ${(MAX_FILE_BYTES / GiB).toFixed(1)} GiB)`));
 
     for (const [i, batch] of batches.entries()) {

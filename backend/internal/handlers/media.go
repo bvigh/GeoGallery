@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -364,6 +365,16 @@ func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("upload: request body too large", "owner", ownerID,
 				"content_length", r.ContentLength, "limit", maxUploadBodyBytes)
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, multipart.ErrMessageTooLarge) {
+			// Go's form reader takes at most 1,000 parts (and 10 MiB of plain fields), whatever
+			// the body's size. The Upload page sends two parts a file, the file and its file_mtime,
+			// so at most 400 files a request (MAX_BATCH_FILES in frontend/src/lib/uploadBatches.ts).
+			slog.Warn("upload: form has too many parts", "owner", ownerID,
+				"content_length", r.ContentLength, "elapsed", time.Since(start), "err", err)
+			http.Error(w, "too many parts in one upload: at most 1000, two a file with its file_mtime",
+				http.StatusRequestEntityTooLarge)
 			return
 		}
 		// Includes client disconnects and a full temp dir while spooling parts to disk.
