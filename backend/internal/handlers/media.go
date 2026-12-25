@@ -327,6 +327,14 @@ var maxUploadBodyBytes int64 = 4 << 30 // var so tests can lower it
 // temp files. A var so tests can force spooling.
 var uploadFormMaxMemory int64 = 32 << 20
 
+// uploadWorkTimeout bounds what an upload does once its body is read: storing its files, then the
+// GPS matcher, trip detection and the album insert. That work goes on after the client stops
+// waiting (Upload), so this is what ends a batch that hangs. On the hosted server a 512 MiB batch
+// of photos took about 90 s, a 2 GB video about a minute, and an MJPEG AVI was transcoded at about
+// 4.6 MiB/s, so an hour leaves room for the largest file the Upload page sends on a busy day.
+// frontend/nginx.conf waits as long for the answer. A var so tests can shorten it.
+var uploadWorkTimeout = time.Hour
+
 func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	ownerID := auth.MustUser(r.Context()).ID
 	start := time.Now()
@@ -380,12 +388,31 @@ func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("upload: form parsed", "owner", ownerID, "files", len(files), "elapsed", time.Since(start))
 
+	// The files are on this server now. A proxy that stops waiting for the answer (nginx's
+	// proxy_read_timeout), a closed tab or a dropped connection cancels the request's context. On
+	// that context the file being stored would fail, every later one at its first query ("load
+	// clock rules: context canceled"), and the matcher, trip detection and album insert would not
+	// run, while the client counts the whole batch as failed. So the batch is finished on a
+	// context the client's leaving cannot cancel, and uploading the same files again skips what
+	// it stored.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), uploadWorkTimeout)
+	defer cancel()
+
 	mtimes := r.MultipartForm.Value["file_mtime"]
 
 	var uploaded, skipped, failed []string
 	var mediaIDs []string // uploaded and duplicate files alike, for the album
 	timeReport := newTimeReport(registrar.cameraZone)
 	for i, fh := range files {
+		if err := ctx.Err(); err != nil {
+			// Past uploadWorkTimeout every further file would fail at its first query: say it once.
+			for _, rest := range files[i:] {
+				failed = append(failed, rest.Filename)
+			}
+			slog.Error("upload: time limit reached, the remaining files were not stored",
+				"limit", uploadWorkTimeout, "handled", i, "not_stored", len(files)-i, "err", err)
+			break
+		}
 		fileStart := time.Now()
 		f, err := fh.Open()
 		if err != nil {
@@ -402,7 +429,7 @@ func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		registered, err := registrar.registerMedia(r.Context(), ownerID, f, fh.Size, fh.Filename, fallbackMtime)
+		registered, err := registrar.registerMedia(ctx, ownerID, f, fh.Size, fh.Filename, fallbackMtime)
 		f.Close()
 		if err != nil {
 			slog.Error("upload: register media failed", "file", fh.Filename, "size", fh.Size, "err", err)
@@ -421,12 +448,12 @@ func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(uploaded) > 0 {
-		if err := h.runMatcher(r.Context(), h.matcherPool, ownerID, h.matchWindow, true); err != nil {
+		if err := h.runMatcher(ctx, h.matcherPool, ownerID, h.matchWindow, true); err != nil {
 			slog.Error("upload: GPS matcher failed", "err", err)
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
 			return
 		}
-		if err := h.runTripDetect(r.Context(), h.registrar.db, ownerID, h.tripGapHours); err != nil {
+		if err := h.runTripDetect(ctx, h.registrar.db, ownerID, h.tripGapHours); err != nil {
 			slog.Error("upload: trip detect failed", "err", err)
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
 			return
@@ -436,7 +463,7 @@ func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	var albumAdded int64
 	if albumID != "" && len(mediaIDs) > 0 {
 		// Duplicates go in too, so re-uploading a folder into an album fills it.
-		tag, err := h.db.Exec(r.Context(), `
+		tag, err := h.db.Exec(ctx, `
 			INSERT INTO album_media (album_id, media_id, owner_id)
 			SELECT $1, unnest($2::uuid[]), $3
 			ON CONFLICT DO NOTHING`, albumID, mediaIDs, ownerID)
